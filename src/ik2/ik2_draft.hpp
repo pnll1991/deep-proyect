@@ -35,7 +35,11 @@ Drafter* load(const std::string& path, int C, int ctx, cublasHandle_t blas, cuda
 /// The Markov head's bias folded through the target's output head (FP16 [n_rows][C], on the device).
 void fold(Drafter* d, const uint16_t* lm_f16, int n_rows);
 /// The context caches for positions pos0 .. pos0 + m - 1 from tap rows r0 .. r0 + m - 1 (taps [8][ld][C] F32).
-void write_context(Drafter* d, const float* taps, int ld, int r0, int m, int pos0);
+/// When total_end > pos0 + m (multi-chunk prefill), layers whose ring of capacity cap would overwrite earlier positions
+/// before total_end skip writing positions < total_end - cap (bit-exact final ring state).
+void write_context(Drafter* d, const float* taps, int ld, int r0, int m, int pos0, int total_end = 0);
+/// Largest context ring capacity across layers (positions from total_end that the drafter can still observe).
+int max_cap(const Drafter* d);
 /// f_rnn from tap row `row`.
 void set_f_rnn(Drafter* d, const float* taps, int ld, int row);
 /// Drafts 7 tokens (out, host) after the anchor at position P; anchor_h: its embedding, normed (device [C] F32).
@@ -47,10 +51,15 @@ void propose(Drafter* d, int anchor, const float* anchor_h, int P, const uint16_
 void set_head_q8(Drafter* d, const int8_t* q8, const uint16_t* q8d);
 /// VRAM it holds, bytes.
 size_t bytes(const Drafter* d);
+/// Local-layer rings + f_rnn snapshot (host RAM) for exact --serve prompt rollback and parking.
+size_t local_context_bytes(const Drafter* d);
+void save_local_context(Drafter* d, uint8_t* out);
+void load_local_context(Drafter* d, const uint8_t* in);
 /// A conversation of P positions kept in host RAM and brought back (the serve loop's IK2_SLOT_KEEP): the bytes of its
 /// context caches (each layer's slots 0 .. min(P, cap) - 1, and f_rnn), and their copy out to / back from `host`.
+/// When local_snap is non-null, local layers + f_rnn are copied from that snapshot rather than live GPU state.
 size_t context_bytes(const Drafter* d, int P);
-void save_context(Drafter* d, int P, uint8_t* out);
+void save_context(Drafter* d, int P, uint8_t* out, const uint8_t* local_snap = nullptr);
 void load_context(Drafter* d, int P, const uint8_t* in);
 
 }  // namespace ik2::draft

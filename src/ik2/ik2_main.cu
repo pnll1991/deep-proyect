@@ -87,6 +87,7 @@ static inline cudaError_t memAdviseCompat(const void* devPtr, size_t count, cuda
 #include <cstdlib>
 #include <cstring>
 #include <map>
+#include <unordered_map>
 #include <numeric>
 #include <memory>
 #include <string>
@@ -480,26 +481,54 @@ template <class T> T* kv_alloc(size_t n, bool sliding) {
     CU(cudaMallocManaged(&ptr, n * sizeof(T)));
     return ptr;
 }
+// Reusable double-buffered pinned staging for fast GPU Q8_0 planar unpack (freed after dense weights load)
+uint8_t* g_dense_pin[2] = {nullptr, nullptr};
+size_t g_dense_pin_bytes = 0;
+
 // Q8_0 blocks (2 bytes of FP16 scale, 32 int8 values) taken apart into m.q8 / m.q8d on the device; false if the
 // matrix cannot be kept so (another type, or K not a multiple of 128)
 bool upload_planar(Mat& m, const std::vector<const uint8_t*>& parts, const std::vector<size_t>& part_values) {
     if (m.type != k::kQ8_0 || m.K % 128) return false;
     size_t n = 0;
     for (size_t v : part_values) n += v;
-    std::vector<int8_t> q(n);
-    std::vector<uint16_t> d(n / 32);
-    size_t b = 0;
+    const size_t nb_tot = n / 32;
+    m.q8 = dalloc<int8_t>(n);
+    m.q8d = dalloc<uint16_t>(nb_tot);
+    constexpr size_t kChunkBlks = 512ULL * 1024;   // 512K blocks = 17.4 MiB raw per stage
+    constexpr size_t kChunkRaw = kChunkBlks * 34;
+    constexpr size_t kPinRingBytes = 64ULL << 20;  // 64 MiB/slot reused for dense unpack + resident preload
+    if (!g_dense_pin[0]) {
+        g_dense_pin_bytes = kPinRingBytes;
+        for (int i = 0; i < 2; ++i) CU(cudaHostAlloc(&g_dense_pin[i], g_dense_pin_bytes, cudaHostAllocPortable));
+    }
+    if (g_stage_bytes < 2 * kChunkRaw) {
+        if (g_stage) cudaFree(g_stage);
+        g_stage = dalloc<uint8_t>(g_stage_bytes = 2 * kChunkRaw);
+    }
+    cudaEvent_t ev[2];
+    for (int i = 0; i < 2; ++i) CU(cudaEventCreateWithFlags(&ev[i], cudaEventDisableTiming));
+    int cur = 0;
+    size_t b_off = 0;
     for (size_t i = 0; i < parts.size(); ++i) {
         const uint8_t* p = parts[i];
-        for (size_t j = 0; j < part_values[i] / 32; ++j, ++b, p += 34) {
-            std::memcpy(&d[b], p, 2);
-            std::memcpy(&q[b * 32], p + 2, 32);
+        size_t rem = part_values[i] / 32;
+        while (rem > 0) {
+            const size_t take = std::min(rem, kChunkBlks);
+            const size_t bytes = take * 34;
+            CU(cudaEventSynchronize(ev[cur]));
+            std::memcpy(g_dense_pin[cur], p, bytes);
+            uint8_t* dst_raw = g_stage + (size_t) cur * kChunkRaw;
+            CU(cudaMemcpyAsync(dst_raw, g_dense_pin[cur], bytes, cudaMemcpyHostToDevice, g_s));
+            k::unpack_q8_planar(dst_raw, take, m.q8 + b_off * 32, m.q8d + b_off, g_s);
+            CU(cudaEventRecord(ev[cur], g_s));
+            p += bytes;
+            b_off += take;
+            rem -= take;
+            cur ^= 1;
         }
     }
-    m.q8 = dalloc<int8_t>(n);
-    m.q8d = dalloc<uint16_t>(n / 32);
-    CU(cudaMemcpy(m.q8, q.data(), n, cudaMemcpyHostToDevice));
-    CU(cudaMemcpy(m.q8d, d.data(), n / 32 * 2, cudaMemcpyHostToDevice));
+    CU(cudaStreamSynchronize(g_s));
+    for (int i = 0; i < 2; ++i) cudaEventDestroy(ev[i]);
     return true;
 }
 
@@ -1255,8 +1284,8 @@ struct Work {
     static constexpr int kPackRing = 4;
     static constexpr int kMissBatch = 24;
     int Tm, ctx, nk_max, T_sup = 0;
-    size_t blk_ld = 0, lg_cap = 0;
-    float *h, *res, *r, *a, *tmp, *xq, *xk, *xv, *q, *kk, *vv, *rr, *gate, *sink, *dyn, *kconv, *vconv, *o, *lg;
+    size_t blk_ld = 0, lg_cap = 0, fa_lg_cap = 0;
+    float *h, *r, *tmp, *xq, *xk, *xv, *q, *kk, *vv, *rr, *gate, *sink, *dyn, *kconv, *vconv, *o, *lg;
     float *qkv;         // fused projection staging (aliases gu32)
     float *blocks;      // [n_blk][blk_ld][C]
     uint16_t *x16, *xk16, *xv16, *xq16_sup = nullptr;
@@ -1312,9 +1341,10 @@ struct Work {
     // A looped core's passes ([Tm][C] each): the stream the core was first given; the bank of the pass before (the
     // blocks it added after its first, then its final stream); a layer's four messages (q's, k's, v's, the MoE's);
     // its three attention inputs before the messages.
-    float *lp_pre = nullptr, *lp_bank = nullptr, *lp_msg = nullptr, *lp_in = nullptr;
+    float *lp_pre = nullptr, *lp_bank = nullptr, *lp_msg = nullptr, *lp_msg3 = nullptr, *lp_in = nullptr;
     float* lp_msg_all = nullptr;   // a token's messages of a pass, every core layer's ([n_core][4][C]): one launch a pass
     float* lp_g = nullptr;   // the message gates' scratch [3][Tm][2 rank + 2]
+    int* sync_d = nullptr;       // self-resetting atomic arrival counters for fused decode kernels [1024]
     float *lp_a = nullptr, *lp_f = nullptr;   // ... of a chunk's: [3][Tm][rank] and [2][Tm][C]
     float* logits_h = nullptr;   // the resident token path's logits, pinned [n_vocab]
     int *cand_d = nullptr, *cand_h = nullptr, *cand_part = nullptr;   // ... its candidates (k::cand_topk's out), scratch
@@ -1338,6 +1368,7 @@ extern "C" void on_usr1(int) { g_cancel = 1; }
 // stream at the start of layers 5, 11, .., 41, the final normed hidden); with g_rec each short conv's history and
 // inputs are kept, so that a verify window's rejected part can be taken back (rollback()).
 float* g_taps = nullptr;
+bool g_taps_active = true;          // false during dead prefill chunks overwritten before drafter reads
 int g_taps_ld = 0, g_final_tap = 7;   // (the final normed hidden: tap 7, a looped model's 3)
 // the drafter's tap a visit's stream (at its start) is, or -1
 inline int draft_tap(const Config& c, int l, int vis) {
@@ -1430,7 +1461,10 @@ Work& dev_work(int d) { return g_dev[d].W; }
 ExpertCache& dev_cache(int d) { return g_dev[d].EC; }
 void use_dev(int d) {
     if (d == g_cur) return;
-    if (g_stage) cudaFree(g_stage), g_stage = nullptr, g_stage_bytes = 0;   // (the previous device's)
+    if (g_stage) cudaFree(g_stage), g_stage = nullptr, g_stage_bytes = 0;
+    for (int i = 0; i < 2; ++i)
+        if (g_dense_pin[i]) cudaFreeHost(g_dense_pin[i]), g_dense_pin[i] = nullptr;
+    g_dense_pin_bytes = 0;   // (the previous device's)
     CU(cudaSetDevice(d));
     g_cur = d;
     g_s = g_dev[d].s, g_cs = g_dev[d].cs, g_ev = g_dev[d].ev, g_blas = g_dev[d].blas;
@@ -1496,14 +1530,32 @@ void loop_gates_chunk(Work& W, const k::LoopGate* gt, int n, int T, int C, int R
     const float one = 1.0f, zero = 0.0f;
     float *a1 = W.lp_a, *a2 = a1 + (size_t) T * R, *g = a2 + (size_t) T * R;
     float *f = W.lp_f, *gn = f + (size_t) T * C;
+    // When F32 shadows were dropped (IK2_GATE_BF16=1, saving 108 MiB VRAM), expand the exact-BF16 weight tiles
+    // (~1.1 MiB each) into dead scratch W.w16 (~10 MiB) on the fly so activations x/m/g stay full FP32 (0.0 KL drift!).
+    float* wtmp = (float*) W.w16;
     for (int j = 0; j < n; ++j) {
+        const float* Dp = gt[j].D;
+        if (!Dp && gt[j].compact[0]) {
+            k::bf16_to_f32(gt[j].compact[0], (size_t) R * 2 * C, wtmp, g_s);
+            Dp = wtmp;
+        }
         // a1 [T][R] = x D_x^T, a2 = m D_m^T (D [R][2 C]: its rows' halves)
-        CB(cublasSgemm(g_blas, CUBLAS_OP_T, CUBLAS_OP_N, R, T, C, &one, gt[j].D, 2 * C, gt[j].x, C, &zero, a1, R));
-        CB(cublasSgemm(g_blas, CUBLAS_OP_T, CUBLAS_OP_N, R, T, C, &one, gt[j].D + C, 2 * C, gt[j].m, C, &zero, a2, R));
+        CB(cublasSgemm(g_blas, CUBLAS_OP_T, CUBLAS_OP_N, R, T, C, &one, Dp, 2 * C, gt[j].x, C, &zero, a1, R));
+        CB(cublasSgemm(g_blas, CUBLAS_OP_T, CUBLAS_OP_N, R, T, C, &one, Dp + C, 2 * C, gt[j].m, C, &zero, a2, R));
         k::loop_gate_mix(gt[j].x, gt[j].m, a1, a2, T, C, R, eps, g, g_s);
+        const float* Fp = gt[j].F;
+        const float* Gp = gt[j].G;
+        if (!Fp && gt[j].compact[1]) {
+            k::bf16_to_f32(gt[j].compact[1], (size_t) R * C, wtmp, g_s);
+            Fp = wtmp;
+        }
+        if (!Gp && gt[j].compact[2]) {
+            k::bf16_to_f32(gt[j].compact[2], (size_t) R * C, wtmp + (size_t) R * C, g_s);
+            Gp = wtmp + (size_t) R * C;
+        }
         // f [T][C] = g F, gn = g G (F, G [R][C])
-        CB(cublasSgemm(g_blas, CUBLAS_OP_N, CUBLAS_OP_N, C, T, R, &one, gt[j].F, C, g, R, &zero, f, C));
-        CB(cublasSgemm(g_blas, CUBLAS_OP_N, CUBLAS_OP_N, C, T, R, &one, gt[j].G, C, g, R, &zero, gn, C));
+        CB(cublasSgemm(g_blas, CUBLAS_OP_N, CUBLAS_OP_N, C, T, R, &one, Fp, C, g, R, &zero, f, C));
+        CB(cublasSgemm(g_blas, CUBLAS_OP_N, CUBLAS_OP_N, C, T, R, &one, Gp, C, g, R, &zero, gn, C));
         k::loop_gate_blend(gt[j].x, gt[j].m, f, gn, (size_t) T * C, gt[j].y, g_s);
     }
 }
@@ -1535,7 +1587,7 @@ void run_layer_attn(const Model& M, Layer& Ly, int l, int T, int pos0, const flo
         k::LoopGate gt[3];
         for (int j = 0; j < 3; ++j)
             gt[j] = {W.lp_in + (size_t) (Ly.n_res_q == 3 ? j : 0) * TC, msg + (size_t) j * TC, Ly.lp_down[j],
-                     Ly.lp_forget[j], Ly.lp_gain[j], y32[j]};
+                     Ly.lp_forget[j], Ly.lp_gain[j], y32[j], {Ly.lp_bf[j][0], Ly.lp_bf[j][1], Ly.lp_bf[j][2]}};
         loop_gates_chunk(W, gt, 3, T, C, c.rank, 1e-6f);
         for (int j = 0; j < 3; ++j)
             k::rms_f16(y32[j], nw[j], T, C, c.eps, y16[j], need_x32 ? y32[j] : nullptr, g_s);
@@ -1766,12 +1818,12 @@ void run_layer_attn(const Model& M, Layer& Ly, int l, int T, int pos0, const flo
                                   c.d_rel, Ly.rel_proj, extent, window, sink_p + (size_t) ts * c.H, g_s);
             }
         };
-        if ((g_flash || Ly.page_table) && c.D == 128 && W.relb && extent <= W.relb_ext) {
+        // IK2_FA_BIAS=1: the relative bias made inside the flash kernel from r and rel_proj (no [Tq * H][extent]
+        // table written and read again a chunk of queries; works even when W.relb is null / IK2_RELB=0)
+        static const bool fa_bias = getenv("IK2_FA_BIAS") && atoi(getenv("IK2_FA_BIAS"));
+        const bool fused_bias = fa_bias && c.d_rel == 16 && (g_kv_fp8 || !k::fa_wgmma());
+        if ((g_flash || Ly.page_table) && c.D == 128 && (fused_bias || (W.relb && extent <= W.relb_ext))) {
             if (!g_n_sm) CU(cudaDeviceGetAttribute(&g_n_sm, cudaDevAttrMultiProcessorCount, Ly.dev));
-            // IK2_FA_BIAS=1: the relative bias made inside the flash kernel from r and rel_proj (no [Tq * H][extent]
-            // table written and read again a chunk of queries)
-            static const bool fa_bias = getenv("IK2_FA_BIAS") && atoi(getenv("IK2_FA_BIAS"));
-            const bool fused_bias = fa_bias && c.d_rel == 16 && (g_kv_fp8 || !k::fa_wgmma());
             for (int ts = 0; ts < T; ts += Work::kRelbRows) {
                 const int Tq = std::min(Work::kRelbRows, T - ts);
                 const float one_f = 1.0f, zero_f = 0.0f;
@@ -1783,15 +1835,16 @@ void run_layer_attn(const Model& M, Layer& Ly, int l, int T, int pos0, const flo
                 const float* relp = fused_bias ? Ly.rel_proj : nullptr;
                 const int k_lo = Ly.sliding ? std::max(0, pos0 + ts - c.window + 1) : 0;
                 const int ns = k::attn_flash_splits(Tq, c.H, pos0 + ts + Tq - k_lo, g_n_sm);
+                const size_t fa_cap = W.fa_lg_cap ? W.fa_lg_cap : W.lg_cap;
                 if (g_kv_fp8)
                     k::attn_flash_fp8(W.x16 + (size_t) ts * HD, HD, Ly.kc8, Ly.vc8, attn_kv_cap, c.H, c.KV, c.D, Tq,
                                       pos0 + ts, qk_scale * k_inv, v_inv, W.relb, extent, window,
-                                      sink_p + (size_t) ts * c.H, W.o + (size_t) ts * HD, HD, W.lg, W.lg_cap, ns, g_s,
+                                      sink_p + (size_t) ts * c.H, W.o + (size_t) ts * HD, HD, W.lg, fa_cap, ns, g_s,
                                       Ly.page_table, rq, relp);
                 else
                     k::attn_flash_f16(W.x16 + (size_t) ts * HD, HD, Ly.kc, Ly.vc, attn_kv_cap, c.H, c.KV, c.D, Tq,
                                       pos0 + ts, qk_scale, W.relb, extent, window, sink_p + (size_t) ts * c.H,
-                                      W.o + (size_t) ts * HD, HD, W.lg, W.lg_cap, ns, g_s, Ly.page_table, rq, relp);
+                                      W.o + (size_t) ts * HD, HD, W.lg, fa_cap, ns, g_s, Ly.page_table, rq, relp);
             }
         } else
         for (int ts = 0; ts < T;) {
@@ -2024,9 +2077,11 @@ void run_prefill_moe(const Model& M, Layer& Ly, int l, int T, const uint16_t* xq
         g_pf.lap(g_pf.upload);
 
         static const bool batch_prefill = getenv("IK2_BATCH_PREFILL") && atoi(getenv("IK2_BATCH_PREFILL"));
-        const bool batch = batch_prefill && d == -1 && !Ly.tab_h.empty() && n_miss == 0 && T >= 64 && C % 8 == 0 &&
-                           (size_t)S * (2 * std::max(C, F) + 4 * C) <= X.lg_cap * 4 &&
-                           (size_t)S * 2 * F * sizeof(float) <= X.gu32_bytes;
+        // sorted_input [S][max(C,F)] FP16 lives in X.lg; sorted_out [S][C] F32 aliases X.gu32 (dead right after
+        // swiglu_cap_f32), cutting X.lg requirement 3x (432 -> 144 MiB) so --chunk 4096 takes the single-launch path!
+        const bool batch = batch_prefill && d == -1 && !Ly.tab_h.empty() && n_miss == 0 && T >= 32 && C % 8 == 0 &&
+                           (size_t)S * 2 * std::max(C, F) <= X.lg_cap * 4 &&
+                           (size_t)S * std::max((size_t)2 * F, (size_t)C) * sizeof(float) <= X.gu32_bytes;
         if (batch) {
             for (int t = 0; t < T; ++t)
                 std::sort(inv + t * c.K, inv + (t + 1) * c.K);
@@ -2091,9 +2146,9 @@ void run_prefill_moe(const Model& M, Layer& Ly, int l, int T, const uint16_t* xq
             return tiles_d[ps];
         };
         if (batch) {
-            // Attention has finished. Its temporary output is free until the next visit.
+            // Attention has finished; sorted_input sits in X.lg, and sorted_out aliases X.gu32 (dead after swiglu).
             uint16_t* sorted_input = (uint16_t*)X.lg;
-            float* sorted_out = (float*)(sorted_input + (size_t)S * std::max(C, F));
+            float* sorted_out = X.gu32;
             gather_f16_16_kernel<<<S, 256, 0, g_s>>>(xin, X.gidx, S, C, sorted_input);
             if (grouped) {
                 const int nt = pf_add(0, c.E, 0, 0);
@@ -2304,7 +2359,8 @@ void run_head(const Model& M, int T, bool all_logits, OutMode out_mode, int nb, 
     const int C = c.C;
     const size_t TC = (size_t) T * C;
     g_pf.start();
-    if (out_mode != OutMode::kNone || g_taps) {
+    const bool need_taps = g_taps && g_taps_active;
+    if (out_mode != OutMode::kNone || need_taps) {
         k::ResStates st{};
         for (int i = 0; i < nb; ++i) st.st[i] = W.blocks + (size_t) i * W.blk_ld * C;
         st.st[nb] = h_in;
@@ -2312,14 +2368,14 @@ void run_head(const Model& M, int T, bool all_logits, OutMode out_mode, int nb, 
             k::RmsOuts outs{};
             outs.w[0] = M.out_norm;
             outs.y16[0] = W.x16;
-            outs.y32[0] = (g_taps || g_dense_q8) ? W.xq : nullptr;
+            outs.y32[0] = (need_taps || g_dense_q8) ? W.xq : nullptr;
             k::attn_res_rms_f16(st, nb + 1, M.out_res_score, 1, T, C, 1e-6f, c.eps, outs, g_s);
-            if (g_taps)
+            if (need_taps)
                 CU(cudaMemcpyAsync(g_taps + (size_t) g_final_tap * g_taps_ld * C, W.xq, TC * 4, cudaMemcpyDeviceToDevice, g_s));
         } else {
             k::attn_res(st, nb + 1, M.out_res_score, 1, T, C, 1e-6f, W.tmp, g_s);
             k::rms(W.tmp, M.out_norm, T, C, c.eps, W.xq, g_s);
-            if (g_taps)
+            if (need_taps)
                 CU(cudaMemcpyAsync(g_taps + (size_t) g_final_tap * g_taps_ld * C, W.xq, TC * 4, cudaMemcpyDeviceToDevice, g_s));
             if (out_mode != OutMode::kNone) k::to_f16(W.xq + (size_t) (T - 1) * C, (size_t) C, W.x16, g_s);
         }
@@ -2686,22 +2742,28 @@ void fast_token_launches(Model& M, Work& W, OutMode out_mode, int slot = 0) {
             if (exp_tc) {
                 k::experts_gate_up_swiglu_mma(W.blob, c.K, Ly.eb[0], (const uint16_t*) W.gu32, C, c.F, W.sg, W.su,
                                               c.gate_cap, c.up_cap, W.h16, g_s);
-                k::experts_down_mma(W.blob, c.K, Ly.eb[0] + Ly.eb[1], W.h16, C, c.F, W.y32, g_s);
+                k::experts_down_mma_combine_conv(W.blob, c.K, Ly.eb[0] + Ly.eb[1], W.h16, C, c.F, W.y32, W.wt,
+                                                 Ly.h_mlp, Ly.sc_mlp, W.r, W.h, W.sync_d + 64, g_s);
             } else {
-            if (fast_gate)
-                k::expert_limb_mv(true, W.blob, Ly.eb[0], C, c.F, c.K, W.xq, W.h16, W.y32, W.sg, W.su, c.gate_cap,
-                                  c.up_cap, W.gu32, g_s, q8_gate, true);
-            else
-                k::experts_gate_up_swiglu(W.blob, W.tok, c.K, Ly.ty[0], Ly.ty[1], Ly.eb[0], W.xq, C, c.F, W.sg, W.su,
-                                          c.gate_cap, c.up_cap, W.h16, g_s);
-            if (fast_down && C % 2 == 0)
-                k::expert_limb_mv(false, W.blob, Ly.eb[0] + Ly.eb[1], C, c.F, c.K, W.xq, W.h16, W.y32, W.sg, W.su,
-                                  c.gate_cap, c.up_cap, W.gu32, g_s, Ly.ty[2] == k::kQ8_0, false);
-            else
-                k::experts_down(W.blob, c.K, Ly.ty[2], Ly.eb[0] + Ly.eb[1], W.h16, C, c.F, W.y32, g_s);
+                if (fast_gate)
+                    k::expert_limb_mv(true, W.blob, Ly.eb[0], C, c.F, c.K, W.xq, W.h16, W.y32, W.sg, W.su, c.gate_cap,
+                                      c.up_cap, W.gu32, g_s, q8_gate, true);
+                else
+                    k::experts_gate_up_swiglu(W.blob, W.tok, c.K, Ly.ty[0], Ly.ty[1], Ly.eb[0], W.xq, C, c.F, W.sg, W.su,
+                                              c.gate_cap, c.up_cap, W.h16, g_s);
+                if (fast_down && C % 2 == 0)
+                    k::expert_limb_mv(false, W.blob, Ly.eb[0] + Ly.eb[1], C, c.F, c.K, W.xq, W.h16, W.y32, W.sg, W.su,
+                                      c.gate_cap, c.up_cap, W.gu32, g_s, Ly.ty[2] == k::kQ8_0, false);
+                else
+                    k::experts_down(W.blob, c.K, Ly.ty[2], Ly.eb[0] + Ly.eb[1], W.h16, C, c.F, W.y32, g_s);
+                k::moe_combine_conv(W.y32, W.inv, W.wt, c.K, C, Ly.h_mlp, Ly.sc_mlp, W.r, W.h, g_s);
             }
         }
-        k::moe_combine_conv(W.y32, W.inv, W.wt, c.K, C, Ly.h_mlp, Ly.sc_mlp, W.r, W.h, g_s);
+#ifdef IK2_HOST_AVX2
+        if ((tier_active || host_plan.forced) && !host_plan.active.empty() && host_plan.active[l]) {
+            k::moe_combine_conv(W.y32, W.inv, W.wt, c.K, C, Ly.h_mlp, Ly.sc_mlp, W.r, W.h, g_s);
+        }
+#endif
     }
     if (out_mode == OutMode::kNone) return;
     {   // the head
@@ -2839,10 +2901,14 @@ void block_init(Model& M) {
     g_blk.ready = true;
 }
 
-// rows [r0, r0 + n) of a planar Q8_0 matrix times x16 [T][K] (FP16): y [T][ldy] (the tensor cores, q8_tile)
+// rows [r0, r0 + n) of a planar Q8_0 matrix times x16 [T][K] (FP16) or x32 [T][K] (FP32, 2-limb exact): y [T][ldy]
 void tile_rows(const Mat& m, int r0, int n, const uint16_t* x16, int T, float* y, int ldy) {
     if (!m.q8) die("the block path: a dense matrix that is not planar Q8_0");
     k::q8_tile(m.q8 + (size_t) r0 * m.K, m.q8d + (size_t) r0 * (m.K >> 5), n, m.K, x16, T, y, ldy, g_s);
+}
+void tile_rows_f32(const Mat& m, int r0, int n, const float* x32, int T, float* y, int ldy) {
+    if (!m.q8) die("the block path: a dense matrix that is not planar Q8_0");
+    k::q8_tile_f32(m.q8 + (size_t) r0 * m.K, m.q8d + (size_t) r0 * (m.K >> 5), n, m.K, x32, T, y, ldy, g_s);
 }
 
 void fast_block_launches(Model& M, Work& W, int T, OutMode out_mode, int slot = 0) {
@@ -2885,7 +2951,6 @@ void fast_block_launches(Model& M, Work& W, int T, OutMode out_mode, int slot = 
                 CU(cudaMemcpyAsync(g_taps + (size_t) tap * g_taps_ld * C, W.h, TCb, cudaMemcpyDeviceToDevice, g_s));
         }
         float* x3[3] = {W.xq, W.xk, W.xv};
-        uint16_t* y16[3] = {W.x16, W.xk16, W.xv16};
         const float* nw[3] = {Ly.sliding ? Ly.attn_norm : Ly.q_in_norm, Ly.sliding ? Ly.attn_norm : Ly.k_in_norm,
                               Ly.sliding ? Ly.attn_norm : Ly.v_in_norm};
         bool sep = !Ly.sliding;
@@ -2900,14 +2965,15 @@ void fast_block_launches(Model& M, Work& W, int T, OutMode out_mode, int slot = 
                     gt[j] = {W.lp_in + (size_t) (Ly.n_res_q == 3 ? j : 0) * TC, msg + (size_t) j * TC, Ly.lp_down[j],
                              Ly.lp_forget[j], Ly.lp_gain[j], x3[j], {Ly.lp_bf[j][0], Ly.lp_bf[j][1], Ly.lp_bf[j][2]}};
                 k::loop_gates(gt, 3, T, C, c.rank, 1e-6f, W.lp_g, g_s);
-                for (int j = 0; j < 3; ++j) k::rms_f16(x3[j], nw[j], T, C, c.eps, y16[j], x3[j], g_s);
+                k::rms_multi(k::RmsJobs{{x3[0], x3[1], x3[2]}, {nw[0], nw[1], nw[2]}, {x3[0], x3[1], x3[2]}}, 3, C, c.eps,
+                             g_s, T);
                 sep = true;
             } else if (l > 0) {
                 k::RmsOuts outs{};
-                for (int j = 0; j < Ly.n_res_q; ++j) outs.w[j] = nw[j], outs.y16[j] = y16[j], outs.y32[j] = x3[j];
+                for (int j = 0; j < Ly.n_res_q; ++j) outs.w[j] = nw[j], outs.y32[j] = x3[j];
                 k::attn_res_rms_f16(st, nb + 1, Ly.res_score, Ly.n_res_q, T, C, 1e-6f, c.eps, outs, g_s);
             } else {
-                for (int j = 0; j < (sep ? 3 : 1); ++j) k::rms_f16(W.h, nw[j], T, C, c.eps, y16[j], x3[j], g_s);
+                for (int j = 0; j < (sep ? 3 : 1); ++j) k::rms(W.h, nw[j], T, C, c.eps, x3[j], g_s);
             }
         }
         // the projections (the tensor cores), the k and v short convs (their histories and inputs recorded)
@@ -2917,12 +2983,10 @@ void fast_block_launches(Model& M, Work& W, int T, OutMode out_mode, int slot = 
             const Mat& m = Ly.wqkvrg;   // q | k | v | r | gate
             const int N = m.N;
             if (!sep) {
-                tile_rows(m, 0, N, W.x16, T, W.qkv, N);
+                tile_rows_f32(m, 0, N, W.xq, T, W.qkv, N);
             } else {
-                tile_rows(m, 0, HD, W.x16, T, W.qkv, N);
-                tile_rows(m, HD, KD, W.xk16, T, W.qkv + HD, N);
-                tile_rows(m, HD + KD, KD, W.xv16, T, W.qkv + HD + KD, N);
-                tile_rows(m, HD + 2 * KD, N - HD - 2 * KD, W.x16, T, W.qkv + HD + 2 * KD, N);
+                k::q8_tile_f32(m.q8, m.q8d, N, m.K, W.xq, T, W.qkv, N, g_s,
+                               k::MvAlt{W.xk, HD, KD}, k::MvAlt{W.xv, HD + KD, KD});
             }
             q_p = W.qkv, r_p = W.qkv + HD + 2 * KD, gate_p = r_p + HR;
             q_ld = r_ld = gate_ld = N;
@@ -2933,15 +2997,15 @@ void fast_block_launches(Model& M, Work& W, int T, OutMode out_mode, int slot = 
         } else {
             const Mat& m = Ly.wqrg;     // q | r | gate
             const int N = m.N;
-            tile_rows(m, 0, N, W.x16, T, W.qkv, N);
+            tile_rows_f32(m, 0, N, W.xq, T, W.qkv, N);
             q_p = W.qkv, r_p = W.qkv + HD, gate_p = r_p + HR;
             q_ld = r_ld = gate_ld = N;
             const int DL = c.KV * 4;
             float *kd = W.dyn, *vd = W.dyn + (size_t) T * DL;
             k::mv_f16_rows(Ly.sc_k_dyn16, DL, C, W.xk, C, T, kd, DL, g_s);
             k::mv_f16_rows(Ly.sc_v_dyn16, DL, C, W.xv, C, T, vd, DL, g_s);
-            tile_rows(Ly.wk, 0, KD, W.xk16, T, W.kk, KD);
-            tile_rows(Ly.wv, 0, KD, W.xv16, T, W.vv, KD);
+            tile_rows_f32(Ly.wk, 0, KD, W.xk, T, W.kk, KD);
+            tile_rows_f32(Ly.wv, 0, KD, W.xv, T, W.vv, KD);
             k::conv_block(W.kk, KD, Ly.h_k, Ly.sc_k, kd, DL, c.KV, T, KD, nullptr, 0, W.kconv, KD, Ly.rec_old[0],
                           Ly.rec_x[0], g_s);
             k::conv_block(W.vv, KD, Ly.h_v, Ly.sc_v, vd, DL, c.KV, T, KD, nullptr, 0, W.vconv, KD, Ly.rec_old[1],
@@ -2951,7 +3015,8 @@ void fast_block_launches(Model& M, Work& W, int T, OutMode out_mode, int slot = 
         const int extent = Ly.sliding ? c.extent_swa : c.extent;
         const int window = Ly.sliding ? c.window : (1 << 30);
         const int ring = Ly.sliding ? Ly.kv_cap : 0;
-        const int ns = Ly.sliding ? std::min(g_mma_split, std::max(1, (c.window + 63) / 64)) : g_mma_split;
+        static const int swa_blk_cap = getenv("IK2_SWA_SPLIT") ? std::max(1, atoi(getenv("IK2_SWA_SPLIT"))) : 16;
+        const int ns = Ly.sliding ? std::min({g_mma_split, swa_blk_cap, std::max(1, (c.window + 63) / 64)}) : g_mma_split;
         uint16_t* q16 = W.x16;
         if (g_kv_fp8) {
             k::prep_qkv_r_fp8_block(q_p, q_ld, Ly.q_clip, W.kconv, Ly.kc8, W.vconv, Ly.vc8, r_p, r_ld, Ly.r_clip, T, c.H,
@@ -2959,20 +3024,20 @@ void fast_block_launches(Model& M, Work& W, int T, OutMode out_mode, int slot = 
                                     c.n_floor, Ly.kv_cap, k_scale, v_scale, q16, g_s, Ly.sink16, W.xq, C, W.sink,
                                     Ly.page_table);
             k::attn_block_fp8(q16, r_p, r_ld, W.sink, Ly.kc8, Ly.vc8, ring, c.H, c.KV, W.pos, T, ns, qk_scale / k_scale,
-                              1.0f / v_scale, Ly.rel_proj, c.d_rel, extent, window, W.lg, W.o, gate_p, gate_ld, W.x16,
+                              1.0f / v_scale, Ly.rel_proj, c.d_rel, extent, window, W.lg, W.o, gate_p, gate_ld, nullptr,
                               g_s, Ly.page_table);
         } else {
             k::prep_qkv_r_f16_block(q_p, q_ld, Ly.q_clip, W.kconv, Ly.kc, W.vconv, Ly.vc, r_p, r_ld, Ly.r_clip, T, c.H,
                                     c.KV, c.D, c.d_rel, c.qk_clip, c.rel_clip, c.eps, W.pos, !Ly.sliding, c.alpha,
                                     c.n_floor, Ly.kv_cap, q16, g_s, Ly.sink16, W.xq, C, W.sink, Ly.page_table);
             k::attn_block_f16(q16, r_p, r_ld, W.sink, Ly.kc, Ly.vc, ring, c.H, c.KV, W.pos, T, ns, qk_scale,
-                              Ly.rel_proj, c.d_rel, extent, window, W.lg, W.o, gate_p, gate_ld, W.x16, g_s,
+                              Ly.rel_proj, c.d_rel, extent, window, W.lg, W.o, gate_p, gate_ld, nullptr, g_s,
                               Ly.page_table);
         }
         // the output projection and its short conv (the stream added, but where a block starts)
         const bool first = l % c.block == 0;
         if (first) CU(cudaMemcpyAsync(blk(nb), W.h, TCb, cudaMemcpyDeviceToDevice, g_s));
-        tile_rows(Ly.wo, 0, C, W.x16, T, W.tmp, C);
+        tile_rows_f32(Ly.wo, 0, C, W.o, T, W.tmp, C);
         k::conv_block(W.tmp, C, Ly.h_attn, Ly.sc_attn, nullptr, 0, 0, T, C, first ? nullptr : W.h, C, W.r, C,
                       Ly.rec_old[2], Ly.rec_x[2], g_s);
         if (first) ++nb;
@@ -2989,7 +3054,7 @@ void fast_block_launches(Model& M, Work& W, int T, OutMode out_mode, int slot = 
                 k::rms(W.xq, Ly.ffn_norm, T, C, c.eps, W.xq, g_s);
             } else {
                 k::RmsOuts outs{};
-                outs.w[0] = Ly.ffn_norm, outs.y16[0] = W.x16, outs.y32[0] = W.xq;
+                outs.w[0] = Ly.ffn_norm, outs.y32[0] = W.xq;
                 k::attn_res_rms_f16(st, nb + 1, Ly.ffn_res_score, 1, T, C, 1e-6f, c.eps, outs, g_s);
             }
         }
@@ -3005,7 +3070,8 @@ void fast_block_launches(Model& M, Work& W, int T, OutMode out_mode, int slot = 
             k::experts_block_gu(g_blk.blob, g_blk.n, g_blk.tok, g_blk.row, S, T, Ly.eb[0], C, c.F, limbs, g_blk.sg,
                                 g_blk.su, c.gate_cap, c.up_cap, W.h16, g_s);
             k::experts_block_down(g_blk.blob, g_blk.n, g_blk.row, S, Ly.eb[0] + Ly.eb[1], C, c.F, W.h16, W.y32, g_s);
-        } else if (Ly.ty[0] == k::kQ8_0 && Ly.ty[1] == k::kQ8_0 && Ly.ty[2] == k::kQ8_0 && C % 32 == 0 && c.F % 32 == 0) {
+        } else if (!(getenv("IK2_BLK_Q8_MMA") && !atoi(getenv("IK2_BLK_Q8_MMA"))) &&
+                   Ly.ty[0] == k::kQ8_0 && Ly.ty[1] == k::kQ8_0 && Ly.ty[2] == k::kQ8_0 && C % 32 == 0 && c.F % 32 == 0) {
             uint16_t* limbs = (uint16_t*) W.gu32;
             k::f16_limbs_rows(W.xq, T, C, limbs, g_s);
             k::experts_block_gu_q8(g_blk.blob, g_blk.n, g_blk.tok, g_blk.row, S, T, Ly.eb[0], C, c.F, limbs, g_blk.sg,
@@ -3027,11 +3093,11 @@ void fast_block_launches(Model& M, Work& W, int T, OutMode out_mode, int slot = 
         for (int i = 0; i < nb; ++i) st.st[i] = blk(i);
         st.st[nb] = W.h;
         k::RmsOuts outs{};
-        outs.w[0] = M.out_norm, outs.y16[0] = W.x16, outs.y32[0] = W.xq;
+        outs.w[0] = M.out_norm, outs.y32[0] = W.xq;
         k::attn_res_rms_f16(st, nb + 1, M.out_res_score, 1, T, C, 1e-6f, c.eps, outs, g_s);
         if (g_taps)
             CU(cudaMemcpyAsync(g_taps + (size_t) g_final_tap * g_taps_ld * C, W.xq, TCb, cudaMemcpyDeviceToDevice, g_s));
-        tile_rows(M.out_w, 0, c.n_rows, W.x16, T, W.logits, c.n_rows);
+        tile_rows_f32(M.out_w, 0, c.n_rows, W.xq, T, W.logits, c.n_rows);
         if (out_mode == OutMode::kArgmax) {
             k::argmax_rows(W.logits, c.n_rows, T, c.n_vocab, W.argmax_d, g_s);
             CU(cudaMemcpyAsync(W.argmax_h, W.argmax_d, (size_t) T * 4, cudaMemcpyDeviceToHost, g_s));
@@ -3361,21 +3427,50 @@ void fast_slots(Model& M, const int* tok, const int* pos, const int* slot_ids, i
 void embed_row(Model& M, int t, float* raw, float* out);
 
 struct SampleCfg {   // temp <= 0: greedy
-    double temp = 0, top_p = 1;
-    int top_k = 0;
+    double temp = 0, top_p = 1, min_p = 0;
+    double pen_rep = 1.0, pen_freq = 0.0, pen_pres = 0.0;
+    int top_k = 0, pen_last_n = 64;
     std::mt19937_64* rng = nullptr;
+    bool has_penalties() const {
+        return pen_last_n != 0 && (pen_rep != 1.0 || pen_freq != 0.0 || pen_pres != 0.0);
+    }
 };
-// the serve loop's sampling distribution over candidates cd (logit, token): softmax(logit / temp) over the top_p
-// mass of the min(top_k, kCandK) largest (ties: the lower token first) - pick_top's - as (token, probability)
+// Apply llama.cpp / Maya repetition, frequency, and presence penalties over the last pen_last_n tokens
+void apply_penalties_row(float* row, int n_vocab, const std::vector<int>& hist, const std::vector<int>& extra,
+                         const SampleCfg& sc) {
+    if (!sc.has_penalties()) return;
+    const size_t total = hist.size() + extra.size();
+    const size_t win = sc.pen_last_n < 0 ? total : std::min<size_t>(total, (size_t) sc.pen_last_n);
+    const size_t start = total - win;
+    std::unordered_map<int, int> cnt;
+    cnt.reserve(std::min<size_t>(win, 256));
+    for (size_t idx = start; idx < total; ++idx) {
+        const int t = idx < hist.size() ? hist[idx] : extra[idx - hist.size()];
+        if (t >= 0 && t < n_vocab) ++cnt[t];
+    }
+    for (const auto& kv : cnt) {
+        float& v = row[kv.first];
+        if (sc.pen_rep != 1.0) v = v > 0.0f ? (float) (v / sc.pen_rep) : (float) (v * sc.pen_rep);
+        if (sc.pen_freq != 0.0 || sc.pen_pres != 0.0) v -= (float) (kv.second * sc.pen_freq + sc.pen_pres);
+    }
+}
+// the serve loop's sampling distribution over candidates cd (logit, token): softmax(logit / temp) over top_k, min_p,
+// and top_p mass of the min(top_k, kCandK) largest (ties: the lower token first) as (token, probability)
 std::vector<std::pair<int, double>> sample_dist(std::vector<std::pair<float, int>>& cd, const SampleCfg& sc) {
-    const int kk = std::min((int) cd.size(), sc.top_k > 0 ? std::min(sc.top_k, kCandK) : kCandK);
+    int kk = std::min((int) cd.size(), sc.top_k > 0 ? std::min(sc.top_k, kCandK) : kCandK);
     std::partial_sort(cd.begin(), cd.begin() + kk, cd.end(),
                       [](const std::pair<float, int>& a, const std::pair<float, int>& b) {
                           return a.first > b.first || (a.first == b.first && a.second < b.second);
                       });
     std::vector<double> pr(kk);
+    for (int j = 0; j < kk; ++j) pr[j] = std::exp((cd[j].first - cd[0].first) / sc.temp);
+    if (sc.min_p > 0.0) {
+        int mp_keep = 1;
+        while (mp_keep < kk && pr[mp_keep] >= sc.min_p) ++mp_keep;
+        kk = mp_keep;
+    }
     double z = 0;
-    for (int j = 0; j < kk; ++j) z += (pr[j] = std::exp((cd[j].first - cd[0].first) / sc.temp));
+    for (int j = 0; j < kk; ++j) z += pr[j];
     double acc = 0;
     int keep = kk;
     for (int j = 0; j < kk; ++j) {
@@ -3407,46 +3502,155 @@ int sample_from(const std::vector<std::pair<int, double>>& d, std::mt19937_64& r
     return d[0].first;
 }
 
-// When to draft and how wide (IK2_DRAFT_WIDTH the widest; IK2_DRAFT_ADAPT=0: always that wide): a step's expected
-// tokens (1 - a^B) / (1 - a) - a the drafts' acceptance, each accepted given the one before it, from the recent
-// steps - over its measured time, against a plain token's; a plain run drafts once in a while to look again.
+// When to draft and how wide (IK2_DRAFT_WIDTH the widest; IK2_DRAFT_ADAPT=0: always that wide): context-bucketed
+// latency model with per-position decayed acceptance tracking (blended smoothly toward global geometric rate) and
+// CUDA-graph warmup spike suppression so optimal widths B=2..8 converge rapidly with low variance.
 struct SpecCtl {
-    int wmax = 5;
+    static constexpr int kBuckets = 4;   // 0: <8K, 1: 8K-32K, 2: 32K-65K, 3: >=65K
+    int wmax = kBlockMax;                // up to 7 drafts (verify window B = 8)
     bool adapt = true;
-    double c_plain = 7.8e-3, c[kBlockMax + 1] = {};
-    double S = 1, F = 1;   // (the drafts accepted, the ones rejected: decayed counts)
+    int bucket = 0;
+    bool graph_warm_plain = false;
+    bool graph_warm_blk[kBlockMax + 1] = {};
+    bool plain_seen[kBuckets] = {};
+    bool width_seen[kBuckets][kBlockMax + 1] = {};
+    double c_plain_bk[kBuckets] = {};
+    double c_bk[kBuckets][kBlockMax + 1] = {};
+    bool req_det = false;
+    bool req_plain_seen = false;
+    double req_c_plain = 0.0;
+    double req_clock_scale = 1.0;
+    double S = 1.8, F = 1.0;                        // decayed global accepted / rejected counts
+    double pos_acc[kBlockMax - 1] = {};             // decayed per-position acceptances (drafts 0 .. 6)
+    double pos_att[kBlockMax - 1] = {};             // decayed per-position attempts (drafts 0 .. 6)
     int plain_run = 0;
-    int probe = getenv("IK2_DRAFT_PROBE") ? atoi(getenv("IK2_DRAFT_PROBE")) : 8;   // plain tokens before a look
-    int probe_w = 4;
-    double decay = getenv("IK2_DRAFT_DECAY") ? atof(getenv("IK2_DRAFT_DECAY")) : 0.85;
+    int probe_base = getenv("IK2_DRAFT_PROBE") ? atoi(getenv("IK2_DRAFT_PROBE")) : 8;
+    int probe_cur = 8;
+    int probe_w = 3;
+    double decay = getenv("IK2_DRAFT_DECAY") ? atof(getenv("IK2_DRAFT_DECAY")) : 0.88;
     uint64_t steps = 0, plain = 0, drafted = 0, accepted = 0;
     uint64_t hist[kBlockMax] = {};
-    SpecCtl() {
-        const double prior[kBlockMax + 1] = {0, 7.8e-3, 13.3e-3, 15.1e-3, 16.7e-3, 18.2e-3, 19.8e-3, 21.3e-3, 22.8e-3};
-        for (int b = 0; b <= kBlockMax; ++b) c[b] = prior[b];
+    static constexpr double kPlainPrior[kBuckets] = {7.9e-3, 8.8e-3, 10.0e-3, 10.9e-3};
+    static constexpr double kPrior[kBlockMax + 1] = {0, 7.9e-3, 13.2e-3, 14.5e-3, 15.7e-3, 17.4e-3, 19.2e-3, 21.1e-3, 23.1e-3};
+    static double init_c(int bk, int b) {
+        return kPrior[b] + (kPlainPrior[bk] - kPlainPrior[0]) * 1.15;
     }
-    int choose(int room) {   // room: the widest a step may be (1: plain)
+    SpecCtl() {
+        probe_cur = probe_base;
+        for (int k = 0; k < kBuckets; ++k) {
+            c_plain_bk[k] = kPlainPrior[k];
+            for (int b = 0; b <= kBlockMax; ++b) c_bk[k][b] = init_c(k, b);
+        }
+    }
+    static int bucket_of(int P) { return P < 8192 ? 0 : P < 32768 ? 1 : P < 65536 ? 2 : 3; }
+    void begin_request(int P, bool deterministic = false) {
+        S = 1.8, F = 1.0, plain_run = 0;
+        req_det = deterministic;
+        req_plain_seen = false, req_c_plain = 0.0, req_clock_scale = 1.0;
+        for (int j = 0; j < kBlockMax - 1; ++j) pos_acc[j] = 0.0, pos_att[j] = 0.0;
+        bucket = bucket_of(P);
+        probe_cur = bucket >= 3 ? std::max(probe_base, 16) : probe_base;
+    }
+    double meas_plain(int bk) const {
+        if (req_plain_seen) return req_c_plain;
+        // Scale baseline plain latency by current request's live thermal/clock ratio so stale high-boost
+        // plain timings from an earlier low-power turn never bias a power-capped spec turn.
+        const double scaled = kPlainPrior[bk] * req_clock_scale;
+        return plain_seen[bk] ? std::max(c_plain_bk[bk], scaled) : scaled;
+    }
+    double meas_c(int bk, int b) const {
+        if (width_seen[bk][b]) return c_bk[bk][b];
+        // Linear interpolation / extrapolation from measured widths in this context bucket (or kPrior slope).
+        int lo = -1, hi = -1;
+        for (int k = 2; k <= kBlockMax; ++k) {
+            if (!width_seen[bk][k]) continue;
+            if (k < b) lo = k;
+            else if (hi < 0) hi = k;
+        }
+        if (lo > 0 && hi > 0) {
+            const double t = (double) (b - lo) / (double) (hi - lo);
+            return c_bk[bk][lo] + t * (c_bk[bk][hi] - c_bk[bk][lo]);
+        }
+        const int ref = lo > 0 ? lo : hi;
+        if (ref > 0) {
+            return std::max(meas_plain(bk) * 1.05, c_bk[bk][ref] + (kPrior[b] - kPrior[ref]));
+        }
+        return init_c(bk, b) + std::max(0.0, meas_plain(bk) - kPlainPrior[bk]);
+    }
+    double eff_plain(int bk) const { return req_det ? kPlainPrior[bk] : meas_plain(bk); }
+    double est_c(int bk, int b) const { return req_det ? init_c(bk, b) : meas_c(bk, b); }
+    double cur_plain() const { return meas_plain(std::clamp(bucket, 0, kBuckets - 1)); }
+    double cur_c(int b) const { return meas_c(std::clamp(bucket, 0, kBuckets - 1), b); }
+    int choose(int room, int P = 0) {   // room: the widest a step may be (1: plain)
         const int bmax = std::min(wmax, room);
         if (bmax < 2) return 1;
         if (!adapt) return bmax;
-        const double a = std::min(0.98, (S + 0.5) / (S + F + 1.0));
+        const int bk = bucket_of(P);
+        bucket = bk;
+        if (bk >= 3 && !req_det && !plain_seen[bk]) return 1;   // anchor steady-state >=65K plain latency first if enabled
+        const double a_glob = std::min(0.98, (S + 0.5) / (S + F + 1.0));
+        double p_pos[kBlockMax - 1];
+        for (int j = 0; j < kBlockMax - 1; ++j)
+            p_pos[j] = std::min(0.985, (pos_acc[j] + 1.5 * a_glob) / (pos_att[j] + 1.5));
         int best = 1;
-        double vb = 1.0 / c_plain;
+        double vb = 1.0 / eff_plain(bk);
+        double e = 1.0, prod = 1.0;
         for (int b = 2; b <= bmax; ++b) {
-            const double e = (1.0 - std::pow(a, b)) / (1.0 - a), v = e / c[b];
+            prod *= p_pos[b - 2];
+            e += prod;
+            const double v = e / est_c(bk, b);
             if (v > vb) vb = v, best = b;
         }
-        if (best == 1 && plain_run >= probe) best = std::min(probe_w, bmax);   // (a look at the acceptance again)
+        if (best == 1 && plain_run >= probe_cur) best = std::min(probe_w, bmax);
         return best;
     }
-    void took_plain(double t) {
-        c_plain = 0.9 * c_plain + 0.1 * t;
+    void took_plain(double t, int P = 0) {
+        const int bk = bucket_of(P);
+        bucket = bk;
+        if (!graph_warm_plain) {
+            graph_warm_plain = true;
+        } else if (plain_run >= 1) {   // skip 1st plain after spec so async write_context overlap is included
+            c_plain_bk[bk] = plain_seen[bk] ? (0.85 * c_plain_bk[bk] + 0.15 * t) : t;
+            plain_seen[bk] = true;
+            req_c_plain = req_plain_seen ? (0.8 * req_c_plain + 0.2 * t) : t;
+            req_plain_seen = true;
+        }
         ++plain, ++plain_run;
     }
-    void took_spec(int B, int acc, double t) {
-        c[B] = 0.8 * c[B] + 0.2 * t;
+    void took_spec(int B, int acc, double t, int P = 0) {
+        const int bk = bucket_of(P);
+        bucket = bk;
+        if (!graph_warm_blk[B]) {
+            graph_warm_blk[B] = true;
+        } else {
+            c_bk[bk][B] = width_seen[bk][B] ? (0.8 * c_bk[bk][B] + 0.2 * t) : t;
+            width_seen[bk][B] = true;
+            const double ratio = std::clamp(t / init_c(bk, B), 0.85, 1.5);
+            req_clock_scale = 0.75 * req_clock_scale + 0.25 * ratio;
+            if (!plain_seen[bk]) c_plain_bk[bk] = kPlainPrior[bk] * req_clock_scale;
+            // Relax other widths toward live slope from B so transient GPU contention never permanently locks out B=8.
+            for (int k = 2; k <= kBlockMax; ++k) {
+                if (k == B || !width_seen[bk][k]) continue;
+                const double est = std::max(eff_plain(bk) * 1.05, c_bk[bk][B] + (kPrior[k] - kPrior[B]));
+                c_bk[bk][k] = 0.85 * c_bk[bk][k] + 0.15 * est;
+            }
+        }
         S = decay * S + acc, F = decay * F + (acc < B - 1 ? 1 : 0);
+        for (int j = 0; j < kBlockMax - 1; ++j) pos_acc[j] *= decay, pos_att[j] *= decay;
+        for (int j = 0; j < acc && j < kBlockMax - 1; ++j) pos_acc[j] += 1.0, pos_att[j] += 1.0;
+        if (acc < B - 1 && acc < kBlockMax - 1) pos_att[acc] += 1.0;
         ++steps, drafted += B - 1, accepted += acc, ++hist[acc];
+        const double cp = eff_plain(bk);
+        const double te = req_det ? init_c(bk, B) : t;
+        const bool was_probe = plain_run >= probe_cur;
+        if (was_probe) {
+            if (acc >= std::min(2, B - 1) && (1.0 + acc) / te > 1.0 / cp)
+                probe_cur = bk >= 3 ? std::max(probe_base, 16) : probe_base;
+            else
+                probe_cur = std::min(64, probe_cur * 2);
+        } else if ((1.0 + acc) / te > 1.0 / cp) {
+            probe_cur = bk >= 3 ? std::max(probe_base, 16) : probe_base;
+        }
         plain_run = 0;
     }
 };
@@ -3594,14 +3798,19 @@ void forward(Model& M, const int* tok, int T, int pos0, bool all_logits, OutMode
         if (M.V[vis].pass > 0) {   // the layer's messages: q's, k's, v's, the MoE's
             k::ResStates st{};
             for (int i = 0; i < n_bank; ++i) st.st[i] = W.lp_bank + (size_t) i * TC;
-            // (two queries a launch: the kernel takes at most three)
+            // (two queries a launch: the kernel takes at most three; keep msg[3] at fixed W.lp_msg3 when aliased)
             k::attn_res(st, n_bank, Ly.lp_query, 2, T, C, 1e-6f, W.lp_msg, g_s);
-            k::attn_res(st, n_bank, Ly.lp_query + (size_t) 2 * C, 2, T, C, 1e-6f, W.lp_msg + 2 * TC, g_s);
+            if (W.lp_msg3) {
+                k::attn_res(st, n_bank, Ly.lp_query + (size_t) 2 * C, 1, T, C, 1e-6f, W.lp_msg + 2 * TC, g_s);
+                k::attn_res(st, n_bank, Ly.lp_query + (size_t) 3 * C, 1, T, C, 1e-6f, W.lp_msg3, g_s);
+            } else {
+                k::attn_res(st, n_bank, Ly.lp_query + (size_t) 2 * C, 2, T, C, 1e-6f, W.lp_msg + 2 * TC, g_s);
+            }
             msg = W.lp_msg;
         }
         // (the drafter's taps: the stream at the start of layers 5, 11, .., 41 - and of a looped model's visits 5, 23
         // and 41, its mtp_config's target_layer_ids)
-        if (g_taps) {
+        if (g_taps && g_taps_active) {
             const int tap = draft_tap(c, l, vis);
             if (tap >= 0)
                 CU(cudaMemcpyAsync(g_taps + (size_t) tap * g_taps_ld * C, W.h, TC * 4, cudaMemcpyDeviceToDevice, g_s));
@@ -3616,7 +3825,9 @@ void forward(Model& M, const int* tok, int T, int pos0, bool all_logits, OutMode
             st.st[nb] = W.r;
             if (msg) {   // (its message gates the input before the norm)
                 k::attn_res(st, nb + 1, Ly.ffn_res_score, 1, T, C, 1e-6f, W.xq, g_s);
-                const k::LoopGate gt{W.xq, msg + (size_t) 3 * TC, Ly.lp_down[3], Ly.lp_forget[3], Ly.lp_gain[3], W.xq};
+                const float* msg3 = W.lp_msg3 ? W.lp_msg3 : msg + (size_t) 3 * TC;
+                const k::LoopGate gt{W.xq, msg3, Ly.lp_down[3], Ly.lp_forget[3], Ly.lp_gain[3], W.xq,
+                                     {Ly.lp_bf[3][0], Ly.lp_bf[3][1], Ly.lp_bf[3][2]}};
                 loop_gates_chunk(W, &gt, 1, T, C, c.rank, 1e-6f);
                 k::rms_f16(W.xq, Ly.ffn_norm, T, C, c.eps, W.x16, W.xq, g_s);
             } else {
@@ -5123,15 +5334,15 @@ int main(int argc, char** argv) {
                 const std::string p = b + "loop_" + mod[m] + "_";
                 const bool compact = g_fast_want && getenv("IK2_GATE_BF16") && atoi(getenv("IK2_GATE_BF16"));
                 const auto down = host_f32(S, p + "down.weight", (size_t)c.rank * 2 * C);
-                Ly.lp_down[m] = dev_f32(down);
                 if (compact) Ly.lp_bf[m][0] = exact_bf16(down);
+                if (!Ly.lp_bf[m][0]) Ly.lp_down[m] = dev_f32(down);
                 for (int fg = 0; fg < 2; ++fg) {   // (the file's [C][rank] by rank, [rank][C]: k::loop_gate's layout)
                     const auto w = host_f32(S, p + (fg ? "gain.weight" : "forget.weight"), C * c.rank);
                     std::vector<float> t(w.size());
                     for (size_t ch = 0; ch < C; ++ch)
                         for (int r = 0; r < c.rank; ++r) t[(size_t) r * C + ch] = w[ch * c.rank + r];
-                    (fg ? Ly.lp_gain[m] : Ly.lp_forget[m]) = dev_f32(t);
                     if (compact) Ly.lp_bf[m][fg + 1] = exact_bf16(t);
+                    if (!Ly.lp_bf[m][fg + 1]) (fg ? Ly.lp_gain[m] : Ly.lp_forget[m]) = dev_f32(t);
                 }
             }
             // loop_res_query: rows 2 i (q's) and 2 i + 1 (the MoE's) of core layer i; loop_kv_res_query: k's and v's
@@ -5189,6 +5400,11 @@ int main(int argc, char** argv) {
     M.embd_type = (int) S.info("token_embd.weight")->type;
     if (!k::block_values(M.embd_type)) die("token_embd's type");
     if (g_stage) cudaFree(g_stage), g_stage = nullptr, g_stage_bytes = 0;
+    if (!g_fast_want) {   // keep g_dense_pin[2] (2x32 MiB) alive to reuse for resident preload, freeing right after
+        for (int i = 0; i < 2; ++i)
+            if (g_dense_pin[i]) cudaFreeHost(g_dense_pin[i]), g_dense_pin[i] = nullptr;
+        g_dense_pin_bytes = 0;
+    }
     {
         size_t kv_bytes = 0;
         for (const auto& Vi : M.V) {
@@ -5229,16 +5445,6 @@ int main(int argc, char** argv) {
             Layer& Ly = M.L[J.l];
             const uint8_t* p = S.data(J.name);
             for (size_t i = 0; i < J.roles.size(); ++i) Ly.host[J.roles[i]] = p + i * Ly.eb[J.roles[i]];
-            {   // (read ahead: a cold file otherwise comes in a page fault at a time)
-                const size_t pg = 4096, a0 = (size_t) p & ~(pg - 1);
-                const size_t len = (size_t) p - a0 + tensor_bytes(*S.info(J.name));
-#ifdef _WIN32
-                WIN32_MEMORY_RANGE_ENTRY entry{(void*) a0, len};
-                PrefetchVirtualMemory(GetCurrentProcess(), 1, &entry, 0);
-#else
-                ::madvise((void*) a0, len, MADV_WILLNEED);
-#endif
-            }
         }
         std::printf("experts: read where the files are mapped (IK2_HOST=mmap)\n");
         std::fflush(stdout);
@@ -5467,23 +5673,77 @@ int main(int argc, char** argv) {
     W.blk_ld = T_buf;
     for (float** p : {&W.h, &W.r, &W.tmp})
         *p = work_alloc<float>(T_buf * C);
-    for (float** p : {&W.res, &W.a, &W.xq, &W.xk, &W.xv})
+    for (float** p : {&W.xq, &W.xk, &W.xv})
         *p = work_alloc<float>(Tm * C);
-    W.q = work_alloc<float>(Tm * HD), W.gate = work_alloc<float>(Tm * HD), W.o = work_alloc<float>(Tm * HD);
-    W.kk = work_alloc<float>(Tm * KD), W.vv = work_alloc<float>(Tm * KD), W.kconv = work_alloc<float>(Tm * KD);
-    W.vconv = work_alloc<float>(Tm * KD);
-    W.rr = work_alloc<float>(Tm * c.H * c.d_rel), W.sink = work_alloc<float>(Tm * c.H);
+    W.sink = work_alloc<float>(Tm * c.H);
     W.dyn =
         work_alloc<float>(2 * Tm * c.KV * 4); // (a full layer's dynamic taps: k's, and on the resident path v's beside)
     W.lg_cap = std::max((size_t) 8 * c.H * (size_t) ctx + (size_t) 8 * c.H * 128 * 130, (size_t) 64 << 20);
-    const bool flash_only = g_flash && c.D == 128 && (!getenv("IK2_RELB") || atoi(getenv("IK2_RELB")));
-    if (flash_only && g_fast_want) W.lg_cap = std::max((size_t)64 << 20, (size_t)8 * c.H * 128 * 130);
+    const bool fa_bias_on = getenv("IK2_FA_BIAS") && atoi(getenv("IK2_FA_BIAS")) && c.d_rel == 16 && (g_kv_fp8 || !k::fa_wgmma());
+    const bool relb_want = !getenv("IK2_RELB") || std::atoi(getenv("IK2_RELB"));
+    const bool flash_only = g_flash && c.D == 128 && (fa_bias_on || relb_want);
+    if (flash_only && g_fast_want) {
+        static const bool batch_pf = getenv("IK2_BATCH_PREFILL") && atoi(getenv("IK2_BATCH_PREFILL"));
+        const size_t batch_lg = batch_pf ? (size_t) Tm * c.K * std::max(C, (size_t) c.F) / 2 : 0;
+        const size_t min_lg = std::max({(size_t) 16 << 20, batch_lg, k::attn_block_scratch(c.H, kBlockMax, g_mma_split),
+                                        (size_t) std::max(1, g_parallel) * k::attn_decode_mma_scratch(c.H, g_mma_split),
+                                        (size_t) 8 * c.H * 128 * 130});
+        W.lg_cap = stage_cold ? std::max((size_t) 64 << 20, min_lg) : min_lg;
+    }
     W.lg = work_alloc<float>(W.lg_cap, 72ULL << 20);
+    W.gu32_bytes = 4 * std::max({S8 * 2 * (size_t) c.F,
+                  Tm * std::max<size_t>(2 * HD + 2 * KD + (size_t) c.H * c.d_rel + c.H,
+                                        (2 * HD + (size_t) c.H * c.d_rel + c.H) + 2 * (KD + (size_t) c.KV * 4)),
+                  T_buf * 2 * (size_t) c.F, (W.lg_cap + 1) / 2});
+    W.gu32 = work_alloc<float>(W.gu32_bytes / 4);
+    W.qkv = W.gu32;
+    W.lg16 = (uint16_t*) W.gu32;
+    // Non-overlapping phase aliasing on single-GPU resident flash path (reclaims ~376 MiB VRAM -> >2 GiB free at 130K):
+    //   * W.q/gate/o live only during attention after W.qkv (strictly disjoint upper half of W.gu32, dead during MoE).
+    //   * W.kk/vv/kconv/vconv/rr live only during attention [32..102 MiB) of W.lg (disjoint from [0..32 MiB) flash
+    //     scratch AND [108..144 MiB) W.lp_msg[3], and dead during MoE batch_pf sorted_input).
+    //   * W.ex16 aliases W.q (never live during attention).
+    const size_t qkv_max_f = Tm * std::max<size_t>(
+        2 * HD + 2 * KD + (size_t) c.H * c.d_rel + c.H,
+        (2 * HD + (size_t) c.H * c.d_rel + c.H) + 2 * (KD + (size_t) c.KV * 4));
+    const size_t qkv_pad_f = (qkv_max_f + 63) & ~(size_t) 63;
+    const bool alias_qgo = flash_only && g_fast_want && W.T_sup == 0 && !dual() &&
+                           W.gu32_bytes >= (qkv_pad_f + 3 * Tm * HD) * sizeof(float);
+    if (alias_qgo) {
+        W.q = W.gu32 + qkv_pad_f;
+        W.gate = W.q + Tm * HD;
+        W.o = W.gate + Tm * HD;
+    } else {
+        W.q = work_alloc<float>(Tm * HD);
+        W.gate = work_alloc<float>(Tm * HD);
+        W.o = work_alloc<float>(Tm * HD);
+    }
+    const size_t fa_res_f = 8ULL << 20;   // 32 MiB reserved at W.lg[0..32 MiB) for attn_flash / attn_block_mma
+    const size_t kv_alias_f = 4 * Tm * KD + Tm * (size_t) c.H * c.d_rel;
+    const bool alias_lg_kv = flash_only && g_fast_want && W.T_sup == 0 && !dual() && !stage_cold &&
+                             W.lg_cap >= fa_res_f + kv_alias_f + (c.n_pass > 1 ? Tm * C : 0) &&
+                             fa_res_f >= k::attn_block_scratch(c.H, kBlockMax, g_mma_split) &&
+                             fa_res_f >= (size_t) std::max(1, g_parallel) * k::attn_decode_mma_scratch(c.H, g_mma_split);
+    if (alias_lg_kv) {
+        W.fa_lg_cap = fa_res_f;
+        W.kk = W.lg + fa_res_f;
+        W.vv = W.kk + Tm * KD;
+        W.kconv = W.vv + Tm * KD;
+        W.vconv = W.kconv + Tm * KD;
+        W.rr = W.vconv + Tm * KD;
+    } else {
+        W.fa_lg_cap = W.lg_cap;
+        W.kk = work_alloc<float>(Tm * KD);
+        W.vv = work_alloc<float>(Tm * KD);
+        W.kconv = work_alloc<float>(Tm * KD);
+        W.vconv = work_alloc<float>(Tm * KD);
+        W.rr = work_alloc<float>(Tm * c.H * c.d_rel);
+    }
     W.blocks = work_alloc<float>((size_t)(c.n_layer / c.block + 1) * T_buf * C);
     W.x16 = work_alloc<uint16_t>(Tm * std::max(C, HD)), W.xk16 = work_alloc<uint16_t>(Tm * C),
     W.xv16 = work_alloc<uint16_t>(Tm * C);
     if (W.T_sup > 0 || dual()) W.xq16_sup = work_alloc<uint16_t>(T_buf * C);
-    if (!getenv("IK2_RELB") || std::atoi(getenv("IK2_RELB"))) {
+    if (relb_want && !(flash_only && fa_bias_on)) {
         W.relb_ext = std::max(c.extent, c.extent_swa);
         W.relb = work_alloc<float>((size_t)Work::kRelbRows * c.H * W.relb_ext);
     }
@@ -5494,16 +5754,12 @@ int main(int argc, char** argv) {
     }
     W.pos = work_alloc<int>(T_buf);
     W.rlog = work_alloc<float>(T_buf * c.E), W.route_d = work_alloc<int>(S_buf * 2);
-    W.ex16 = work_alloc<uint16_t>(T_buf * C),
+    if (alias_qgo && W.lg_cap * sizeof(float) >= T_buf * C * sizeof(uint16_t))
+        W.ex16 = (uint16_t*) W.lg;
+    else
+        W.ex16 = work_alloc<uint16_t>(T_buf * C);
     W.w16 = work_alloc<uint16_t>((size_t)2 * c.F * C); // (one expert's tokens)
     W.h16 = work_alloc<uint16_t>(std::max<size_t>(64, T_buf) * c.F);
-    W.gu32_bytes = 4 * std::max({S8 * 2 * (size_t) c.F,
-                  Tm * std::max<size_t>(2 * HD + 2 * KD + (size_t) c.H * c.d_rel + c.H,
-                                        (2 * HD + (size_t) c.H * c.d_rel + c.H) + 2 * (KD + (size_t) c.KV * 4)),
-                  T_buf * 2 * (size_t) c.F, (W.lg_cap + 1) / 2});
-    W.gu32 = work_alloc<float>(W.gu32_bytes / 4);
-    W.qkv = W.gu32;
-    W.lg16 = (uint16_t*) W.gu32;
     W.y32 = work_alloc<float>(std::max<size_t>(64, T_buf) * C);
     if (g_tp)
         W.tp_h = work_alloc<uint16_t>(std::max<size_t>(64, S_buf) *
@@ -5568,13 +5824,31 @@ int main(int argc, char** argv) {
         W.lp_pre = work_alloc<float>(Tm * C);
         W.lp_bank = work_alloc<float>((size_t)(n_core / c.block) * Tm *
                                       C); // (the pass's blocks after its first, its final stream)
-        W.lp_msg = work_alloc<float>(4 * Tm * C);
+        // W.lp_msg [4*Tm*C]: [0..2] consumed before QKV/attn; [3] at [3*Tm*C .. 4*Tm*C) strictly above W.lg attention
+        // scratch [0..32 MiB) and aliased kk/vv/kconv/vconv/rr [32..102 MiB), consumed before MoE batch_pf.
+        if (alias_lg_kv && W.lg_cap >= 4 * Tm * C && 3 * Tm * C >= fa_res_f + kv_alias_f) {
+            W.lp_msg = W.lg;
+            W.lp_msg3 = W.lg + 3 * Tm * C;
+        } else {
+            W.lp_msg = work_alloc<float>(4 * Tm * C);
+            W.lp_msg3 = nullptr;
+        }
         W.lp_msg_all = dalloc<float>((size_t) n_core * 4 * C);
-        W.lp_in = work_alloc<float>(3 * Tm * C);
         W.lp_g = work_alloc<float>(3 * Tm * (2 * (size_t)c.rank + 2));
-        W.lp_a = work_alloc<float>(3 * Tm * (size_t)c.rank);
-        W.lp_f = work_alloc<float>(2 * Tm * C);
+        // lp_in [3*Tm*C], lp_f [2*Tm*C], lp_a [3*Tm*rank] never overlap with gu32/qkv (used before QKV/MoE GEMMs)
+        const size_t lp_alias_floats = 5 * Tm * C + 3 * Tm * (size_t) c.rank;
+        if (W.gu32_bytes >= lp_alias_floats * sizeof(float)) {
+            W.lp_in = W.gu32;
+            W.lp_f = W.lp_in + 3 * Tm * C;
+            W.lp_a = W.lp_f + 2 * Tm * C;
+        } else {
+            W.lp_in = work_alloc<float>(3 * Tm * C);
+            W.lp_a = work_alloc<float>(3 * Tm * (size_t)c.rank);
+            W.lp_f = work_alloc<float>(2 * Tm * C);
+        }
     }
+    W.sync_d = dalloc<int>(1024);
+    CU(cudaMemset(W.sync_d, 0, 1024 * sizeof(int)));
     for (auto& Vi : M.V) {   // the conv histories start at zero
         if (M.L[Vi.l].dev != d) continue;
         CU(cudaMemset(Vi.h_k, 0, (size_t) g_parallel * 3 * KD * 4));
@@ -5660,11 +5934,170 @@ int main(int argc, char** argv) {
         if (all && raw) {
             const double tw = now();
             const uint64_t m0 = EC.misses, b0 = EC.bytes_up;
-            int n = 0;
-            for (int l = 0; l < c.n_layer; ++l)
-                for (int e = 0; e < c.E; ++e)
-                    if (!EC.has(l, e)) EC.get(M.L[l], l, e, EC.tick, g_cs, nullptr, true, true), ++n;
-            CU(cudaStreamSynchronize(g_cs));
+            struct LoadJob {
+                int l, e;
+                uint8_t* dst;
+                size_t sb;
+            };
+            std::vector<LoadJob> jobs;
+            jobs.reserve((size_t) c.n_layer * c.E);
+            for (int l = 0; l < c.n_layer; ++l) {
+                const size_t sb = EC.pools[EC.layer_pool[l]].slot_bytes;
+                for (int e = 0; e < c.E; ++e) {
+                    if (!EC.has(l, e)) {
+                        uint8_t* dst = EC.get(M.L[l], l, e, EC.tick, g_cs, nullptr, false, true);
+                        jobs.push_back({l, e, dst, sb});
+                    }
+                }
+            }
+            const int n = (int) jobs.size();
+            if (n > 0 && host_mmap && EC.tp < 0) {
+                // Double-buffered pinned staging ring (2 x 64 MiB, reusing g_dense_pin) filled sequentially per tensor
+                // role by 3 persistent worker threads and scattered into expert slots via cudaMemcpy2DAsync (~11.5-12.5
+                // GB/s H2D vs ~6.8 GB/s with 3-role scattered memcpy across 180 MiB tensor offsets).
+                constexpr size_t kStageB = 64ULL << 20;
+                uint8_t* stg[2] = {nullptr, nullptr};
+                bool own_stg[2] = {false, false};
+                cudaEvent_t ev[2] = {nullptr, nullptr};
+                bool pinned_ok = true;
+                for (int i = 0; i < 2; ++i) {
+                    if (g_dense_pin[i] && g_dense_pin_bytes >= kStageB) {
+                        stg[i] = g_dense_pin[i];
+                    } else if (cudaHostAlloc(&stg[i], kStageB, cudaHostAllocPortable) == cudaSuccess) {
+                        own_stg[i] = true;
+                    } else {
+                        cudaGetLastError();
+                        pinned_ok = false;
+                        break;
+                    }
+                    CU(cudaEventCreateWithFlags(&ev[i], cudaEventDisableTiming));
+                }
+                if (pinned_ok) {
+                    const int n_th = std::min(3, std::max(1, threads));
+                    std::mutex mtx;
+                    std::condition_variable cv_go, cv_done;
+                    int gen = 0, busy = 0;
+                    bool stop_pool = false;
+                    const uint8_t* cur_src = nullptr;
+                    uint8_t* cur_stg = nullptr;
+                    size_t cur_bytes = 0;
+                    int cur_th = 1;
+                    auto run_seq = [&](int t_id) {
+                        const size_t a = (cur_bytes * (size_t) t_id) / (size_t) cur_th;
+                        const size_t b = (cur_bytes * (size_t) (t_id + 1)) / (size_t) cur_th;
+                        if (b > a) std::memcpy(cur_stg + a, cur_src + a, b - a);
+                    };
+                    std::vector<std::thread> pool;
+                    pool.reserve(n_th > 1 ? n_th - 1 : 0);
+                    for (int t = 1; t < n_th; ++t) {
+                        pool.emplace_back([&, t]() {
+                            int seen = 0;
+                            while (true) {
+                                std::unique_lock<std::mutex> lk(mtx);
+                                cv_go.wait(lk, [&] { return stop_pool || gen != seen; });
+                                if (stop_pool) return;
+                                seen = gen;
+                                const int active = cur_th;
+                                lk.unlock();
+                                if (t < active) run_seq(t);
+                                lk.lock();
+                                if (--busy == 0) cv_done.notify_one();
+                            }
+                        });
+                    }
+                    auto parallel_copy = [&](uint8_t* dst_stg, const uint8_t* src, size_t bytes) {
+                        cur_stg = dst_stg;
+                        cur_src = src;
+                        cur_bytes = bytes;
+                        cur_th = (bytes >= (1ULL << 20)) ? n_th : 1;
+                        if (cur_th > 1) {
+                            {
+                                std::lock_guard<std::mutex> lk(mtx);
+                                busy = n_th - 1;
+                                ++gen;
+                            }
+                            cv_go.notify_all();
+                            run_seq(0);
+                            std::unique_lock<std::mutex> lk(mtx);
+                            cv_done.wait(lk, [&] { return busy == 0; });
+                        } else {
+                            run_seq(0);
+                        }
+                    };
+                    int cur = 0;
+                    for (int i0 = 0; i0 < n;) {
+                        // Group contiguous runs of experts within the same layer so each role tensor is copied sequentially
+                        const int l = jobs[i0].l;
+                        const size_t sb = jobs[i0].sb;
+                        const int e_start = jobs[i0].e;
+                        uint8_t* dst0 = jobs[i0].dst;
+                        int i1 = i0 + 1;
+                        while (i1 < n && jobs[i1].l == l && jobs[i1].e == e_start + (i1 - i0) &&
+                               jobs[i1].dst == dst0 + (size_t) (i1 - i0) * sb) {
+                            ++i1;
+                        }
+                        const int run_e = i1 - i0;
+                        const Layer& Ly = M.L[l];
+                        struct Span { const uint8_t* src; size_t row_b; size_t dst_off; };
+                        Span spans[3];
+                        int n_spans = 0;
+                        bool span_ok = true;
+                        if (Ly.host[1] == Ly.host[0] + Ly.eb[0] && Ly.stride[0] == Ly.eb[0] + Ly.eb[1] &&
+                            Ly.stride[1] == Ly.stride[0] && Ly.stride[2] == Ly.eb[2]) {
+                            spans[n_spans++] = {Ly.host[0] + (size_t) e_start * Ly.stride[0], Ly.eb[0] + Ly.eb[1], 0};
+                            spans[n_spans++] = {Ly.host[2] + (size_t) e_start * Ly.stride[2], Ly.eb[2], Ly.eb[0] + Ly.eb[1]};
+                        } else if (Ly.stride[0] == Ly.eb[0] && Ly.stride[1] == Ly.eb[1] && Ly.stride[2] == Ly.eb[2]) {
+                            spans[n_spans++] = {Ly.host[0] + (size_t) e_start * Ly.stride[0], Ly.eb[0], 0};
+                            spans[n_spans++] = {Ly.host[1] + (size_t) e_start * Ly.stride[1], Ly.eb[1], Ly.eb[0]};
+                            spans[n_spans++] = {Ly.host[2] + (size_t) e_start * Ly.stride[2], Ly.eb[2], Ly.eb[0] + Ly.eb[1]};
+                        } else {
+                            span_ok = false;
+                        }
+                        if (!span_ok) {
+                            for (int k = i0; k < i1; ++k) EC.copy_in(Ly, jobs[k].e, jobs[k].dst, g_cs);
+                            i0 = i1;
+                            continue;
+                        }
+                        for (int sp = 0; sp < n_spans; ++sp) {
+                            const size_t row_b = spans[sp].row_b;
+                            const size_t per_b = std::max<size_t>(1, kStageB / row_b);
+                            for (int oe = 0; oe < run_e; oe += (int) per_b) {
+                                const int cnt = std::min((int) per_b, run_e - oe);
+                                const size_t chunk_b = (size_t) cnt * row_b;
+                                CU(cudaEventSynchronize(ev[cur]));
+                                parallel_copy(stg[cur], spans[sp].src + (size_t) oe * row_b, chunk_b);
+                                CU(cudaMemcpy2DAsync(dst0 + (size_t) oe * sb + spans[sp].dst_off, sb, stg[cur], row_b,
+                                                     row_b, (size_t) cnt, cudaMemcpyHostToDevice, g_cs));
+                                CU(cudaEventRecord(ev[cur], g_cs));
+                                EC.bytes_up += chunk_b;
+                                cur ^= 1;
+                            }
+                        }
+                        i0 = i1;
+                    }
+                    CU(cudaStreamSynchronize(g_cs));
+                    if (!pool.empty()) {
+                        {
+                            std::lock_guard<std::mutex> lk(mtx);
+                            stop_pool = true;
+                        }
+                        cv_go.notify_all();
+                        for (auto& w : pool) w.join();
+                    }
+                } else {
+                    for (const auto& jb : jobs) EC.copy_in(M.L[jb.l], jb.e, jb.dst, g_cs);
+                    CU(cudaStreamSynchronize(g_cs));
+                }
+                for (int i = 0; i < 2; ++i) {
+                    if (ev[i]) cudaEventDestroy(ev[i]);
+                    if (own_stg[i] && stg[i]) cudaFreeHost(stg[i]);
+                }
+            } else {
+                for (const auto& jb : jobs) EC.copy_in(M.L[jb.l], jb.e, jb.dst, g_cs);
+                CU(cudaStreamSynchronize(g_cs));
+            }
+            const double dt_res = now() - tw;
+            const double copied_bytes = (double) (EC.bytes_up - b0);
             ++EC.tick;
             for (int l = 0; l < c.n_layer; ++l) {
                 Layer& Ly = M.L[l];
@@ -5681,8 +6114,9 @@ int main(int argc, char** argv) {
             }
             EC.misses = m0, EC.bytes_up = b0;
             g_fast = true;
-            std::printf("resident: every expert in VRAM (%d copied in %.1f s); tokens take the resident path%s\n", n,
-                        now() - tw, g_graph ? ", a CUDA graph each" : "");
+            std::printf("resident: every expert in VRAM (%d copied, %.2f GiB in %.2f s, %.2f GB/s H2D); tokens take the resident path%s\n",
+                        n, copied_bytes / 1073741824.0, dt_res, dt_res > 0 ? copied_bytes / (dt_res * 1e9) : 0.0,
+                        g_graph ? ", a CUDA graph each" : "");
         } else {
             if (!all) {   // (the estimate said yes, the VRAM left after the dense weights and the drafter said no)
                 size_t short_b = 0;
@@ -5709,6 +6143,9 @@ int main(int argc, char** argv) {
     }
     std::fflush(stdout);
     }
+    for (int i = 0; i < 2; ++i)
+        if (g_dense_pin[i]) cudaFreeHost(g_dense_pin[i]), g_dense_pin[i] = nullptr;
+    g_dense_pin_bytes = 0;
     if (g_managed_experts) {
         CU(cudaStreamSynchronize(g_s));
         size_t remaining = 0, total = 0;
@@ -5937,8 +6374,9 @@ int main(int argc, char** argv) {
         struct Req {
             int rid = -1;
             int slot = -1;
-            int max_new = 0, top_k = 0;
-            double temp = 0, top_p = 1;
+            int max_new = 0, top_k = 0, pen_last_n = 64;
+            double temp = 0, top_p = 1, min_p = 0;
+            double pen_rep = 1.0, pen_freq = 0.0, pen_pres = 0.0;
             long long seed = -1;
             std::string emb_path;
             std::vector<int> ids;
@@ -5949,11 +6387,19 @@ int main(int argc, char** argv) {
             int prefill_pos = 0;
             int cached = 0;
             int n_out = 0;
+            int draft_acc = 0, draft_off = 0;
             int pending_tok = -1;
             bool emitted = false;
             bool done = false;
             double t0 = 0, t1 = 0;
             const char* reason = "length";
+            SampleCfg sc() {
+                SampleCfg s;
+                s.temp = temp, s.top_p = top_p, s.min_p = min_p, s.top_k = top_k;
+                s.pen_rep = pen_rep, s.pen_freq = pen_freq, s.pen_pres = pen_pres, s.pen_last_n = pen_last_n;
+                s.rng = &rng;
+                return s;
+            }
         };
         std::deque<std::unique_ptr<Req>> waiting;
         std::vector<std::unique_ptr<Req>> active;
@@ -5970,36 +6416,22 @@ int main(int argc, char** argv) {
         };
 
         auto pick_top_r = [&](std::vector<std::pair<float, int>>& cd, Req& r) -> int {
-            const int kk = std::min((int) cd.size(), r.top_k > 0 ? std::min(r.top_k, kCandK) : kCandK);
-            std::partial_sort(cd.begin(), cd.begin() + kk, cd.end(),
-                              [](const std::pair<float, int>& a2, const std::pair<float, int>& b2) {
-                                  return a2.first > b2.first || (a2.first == b2.first && a2.second < b2.second);
-                              });
-            std::vector<double> pr(kk);
-            double z = 0;
-            for (int j = 0; j < kk; ++j) z += (pr[j] = std::exp((cd[j].first - cd[0].first) / r.temp));
-            double acc = 0;
-            int keep = kk;
-            for (int j = 0; j < kk; ++j) {
-                acc += pr[j] / z;
-                if (acc >= r.top_p) {
-                    keep = j + 1;
-                    break;
-                }
-            }
-            double zk = 0;
-            for (int j = 0; j < keep; ++j) zk += pr[j];
-            double u = std::uniform_real_distribution<double>(0, zk)(r.rng);
-            for (int j = 0; j < keep; ++j) {
-                u -= pr[j];
-                if (u <= 0) return cd[j].second;
-            }
-            return cd[keep - 1].second;
+            const SampleCfg sc = r.sc();
+            const auto dist = sample_dist(cd, sc);
+            return sample_from(dist, r.rng);
         };
         auto pick_row = [&](const float* row, Req& r) -> int {
-            if (r.temp <= 0) return (int) (std::max_element(row, row + c.n_vocab) - row);
+            const SampleCfg sc = r.sc();
+            const float* rp = row;
+            std::vector<float> adj;
+            if (sc.has_penalties() && r.slot >= 0) {
+                adj.assign(row, row + c.n_vocab);
+                apply_penalties_row(adj.data(), c.n_vocab, slots[r.slot].hist, {}, sc);
+                rp = adj.data();
+            }
+            if (r.temp <= 0) return (int) (std::max_element(rp, rp + c.n_vocab) - rp);
             std::vector<std::pair<float, int>> cd(c.n_vocab);
-            for (int v = 0; v < c.n_vocab; ++v) cd[v] = {row[v], v};
+            for (int v = 0; v < c.n_vocab; ++v) cd[v] = {rp[v], v};
             return pick_top_r(cd, r);
         };
 
@@ -6010,8 +6442,8 @@ int main(int argc, char** argv) {
             const double t2 = now();
             const double p_ms = r.prefilling ? (t2 - r.t0) * 1e3 : (r.t1 - r.t0) * 1e3;
             const double d_ms = r.prefilling ? 0.0 : (t2 - r.t1) * 1e3;
-            std::printf("DONE %d %d %zu %.1f %.1f %s 0 0 %d\n", r.rid, r.n_out, r.ids.size(), p_ms, d_ms, r.reason,
-                        r.cached);
+            std::printf("DONE %d %d %zu %.1f %.1f %s %d %d %d\n", r.rid, r.n_out, r.ids.size(), p_ms, d_ms, r.reason,
+                        r.draft_acc, r.draft_off, r.cached);
             std::fflush(stdout);
             if (r.slot >= 0) {
                 if (r.prefilling) reset_slot(r.slot);
@@ -6049,7 +6481,12 @@ int main(int argc, char** argv) {
                 const std::string k = w.substr(0, eq), v = w.substr(eq + 1);
                 if (k == "temperature") rq->temp = std::atof(v.c_str());
                 else if (k == "top_p") rq->top_p = std::atof(v.c_str());
+                else if (k == "min_p") rq->min_p = std::atof(v.c_str());
                 else if (k == "top_k") rq->top_k = std::atoi(v.c_str());
+                else if (k == "penalty_repeat") rq->pen_rep = std::atof(v.c_str());
+                else if (k == "penalty_freq") rq->pen_freq = std::atof(v.c_str());
+                else if (k == "penalty_present") rq->pen_pres = std::atof(v.c_str());
+                else if (k == "penalty_last_n") rq->pen_last_n = std::atoi(v.c_str());
                 else if (k == "seed") rq->seed = std::atoll(v.c_str());
                 else if (k == "rid") rq->rid = std::atoi(v.c_str());
             }
@@ -6229,8 +6666,15 @@ int main(int argc, char** argv) {
         const int slots_check = getenv("IK2_SLOTS_CHECK") ? std::atoi(getenv("IK2_SLOTS_CHECK")) : 0;
         int slots_checked = 0;
         SpecCtl sctl;
+        int sctl_rid = -1;
         const bool spec_on = drafter && g_fast && g_block;
-        sctl.wmax = getenv("IK2_DRAFT_WIDTH") ? std::clamp(atoi(getenv("IK2_DRAFT_WIDTH")), 2, kBlockMax) : 5;
+        const int draft_cap = drafter ? ik2::draft::max_cap(drafter) : 0;
+        // IK2_DRAFT_MAX_P: disable speculation at or above this context length (default: drafter's global KV cap,
+        // where truncation lowers acceptance and zero-overhead plain decode is faster and 100% deterministic).
+        const int draft_max_p = drafter
+            ? (getenv("IK2_DRAFT_MAX_P") ? std::max(0, atoi(getenv("IK2_DRAFT_MAX_P"))) : draft_cap)
+            : 0;
+        sctl.wmax = getenv("IK2_DRAFT_WIDTH") ? std::clamp(atoi(getenv("IK2_DRAFT_WIDTH")), 2, kBlockMax) : kBlockMax;
         sctl.adapt = !(getenv("IK2_DRAFT_ADAPT") && !atoi(getenv("IK2_DRAFT_ADAPT")));
         int pf_rr = 0;
 
@@ -6268,7 +6712,9 @@ int main(int argc, char** argv) {
                     }
                     if (quit_req) {
                         pop_dump();
-                        break;
+                        std::fflush(stdout);
+                        std::fflush(stderr);
+                        std::_Exit(0);
                     }
                 }
                 continue;
@@ -6290,15 +6736,23 @@ int main(int argc, char** argv) {
                     const int p0 = r.prefill_pos;
                     const int n = std::min(chunk, (int) r.ids.size() - p0);
                     const bool last_c = (p0 + n == (int) r.ids.size());
+                    const int total_end = (int) r.ids.size();
+                    const bool want_draft = drafter && draft_slot == r.slot && draft_pos == p0 &&
+                                            total_end < draft_max_p &&
+                                            (last_c || total_end - (p0 + n) < ik2::draft::max_cap(drafter));
                     std::vector<float> lo;
                     if (!r.emb_path.empty()) std::swap(g_img, r.pics);
+                    g_taps_active = want_draft;
                     forward(M, r.ids.data() + p0, n, p0, false, last_c ? OutMode::kLogits : OutMode::kNone,
                             std::string(), lo, nullptr, t_exp, r.slot);
+                    g_taps_active = true;
                     if (!r.emb_path.empty()) std::swap(g_img, r.pics);
                     if (drafter && draft_slot == r.slot) {
                         if (draft_pos == p0) {
-                            ik2::draft::write_context(drafter, g_taps, g_taps_ld, 0, n, p0);
-                            if (last_c) ik2::draft::set_f_rnn(drafter, g_taps, g_taps_ld, n - 1);
+                            if (want_draft) {
+                                ik2::draft::write_context(drafter, g_taps, g_taps_ld, 0, n, p0, total_end);
+                                if (last_c) ik2::draft::set_f_rnn(drafter, g_taps, g_taps_ld, n - 1);
+                            }
                             draft_pos = p0 + n;
                         } else {
                             draft_slot = -1;
@@ -6381,17 +6835,23 @@ int main(int argc, char** argv) {
                     const int sl = r.slot;
                     const int P = (int) slots[sl].hist.size();
                     slots[sl].last_logits.clear();
-                    const bool can_spec = spec_on && draft_slot == sl && draft_pos == P;
-                    int B = can_spec ? sctl.choose(std::min(r.max_new - r.n_out, ctx - P)) : 1;
+                    const bool has_pen = r.sc().has_penalties();
+                    const bool can_spec = spec_on && !has_pen && P < draft_max_p && draft_slot == sl && draft_pos == P;
+                    if (can_spec && r.rid != sctl_rid) {
+                        sctl.begin_request(P, r.temp <= 0);
+                        sctl_rid = r.rid;
+                    }
+                    int B = can_spec ? sctl.choose(std::min(r.max_new - r.n_out, ctx - P), P) : 1;
                     if (B >= 2 && !ensure_slot_pages(sl, P + B - 1)) B = 1;
                     if (B >= 2) {
-                        SampleCfg sc;
-                        sc.temp = r.temp, sc.top_p = r.top_p, sc.top_k = r.top_k, sc.rng = &r.rng;
+                        SampleCfg sc = r.sc();
                         std::vector<int> next;
                         const double ts = now();
                         spec_step(M, drafter, r.pending_tok, P, B, sc, eos_ids, next, sl);
-                        CU(cudaStreamSynchronize(g_s));
-                        sctl.took_spec(B, (int) next.size() - 1, now() - ts);
+                        const int acc = (int) next.size() - 1;
+                        sctl.took_spec(B, acc, now() - ts, P);
+                        r.draft_acc += acc;
+                        r.draft_off += B - 1;
                         slots[sl].hist.push_back(r.pending_tok);
                         for (size_t j = 0; j + 1 < next.size(); ++j) {
                             std::printf("T %d %d\n", r.rid, next[j]);
@@ -6404,21 +6864,24 @@ int main(int argc, char** argv) {
                         r.emitted = false;
                     } else {
                         const double ts = now();
-                        const OutMode om = r.temp <= 0 ? OutMode::kArgmax : (use_cand ? OutMode::kCand : OutMode::kLogits);
+                        const OutMode om = has_pen ? OutMode::kLogits
+                                           : (r.temp <= 0 ? OutMode::kArgmax : (use_cand ? OutMode::kCand : OutMode::kLogits));
                         std::vector<float> lo;
                         std::vector<int> ag;
                         g_cand.n = -1;
                         forward(M, &r.pending_tok, 1, P, false, om, std::string(), lo, &ag, t_exp, sl);
                         slots[sl].hist.push_back(r.pending_tok);
-                        if (drafter && draft_slot == sl && draft_pos == P) {
+                        if (drafter && P < draft_max_p && draft_slot == sl && draft_pos == P) {
                             ik2::draft::write_context(drafter, g_taps, g_taps_ld, 0, 1, P);
                             ik2::draft::set_f_rnn(drafter, g_taps, g_taps_ld, 0);
                             draft_pos = P + 1;
                         } else if (draft_slot == sl) {
                             draft_slot = -1;
                         }
-                        if (can_spec) sctl.took_plain(now() - ts);
-                        if (r.temp <= 0) {
+                        if (can_spec) sctl.took_plain(now() - ts, P);
+                        if (has_pen) {
+                            r.pending_tok = pick_row(lo.data(), r);
+                        } else if (r.temp <= 0) {
                             r.pending_tok = ag[0];
                         } else if (g_cand.n >= 0) {
                             std::vector<std::pair<float, int>> cd(g_cand.n);
@@ -6432,7 +6895,7 @@ int main(int argc, char** argv) {
                 } else if (dec_ok.size() >= 2) {
                     const int B = (int) dec_ok.size();
                     std::vector<int> toks(B), poss(B), sids(B);
-                    bool any_sample = false;
+                    bool any_sample = false, any_pen = false;
                     for (int b = 0; b < B; ++b) {
                         Req& r = *dec_ok[b];
                         toks[b] = r.pending_tok;
@@ -6440,6 +6903,7 @@ int main(int argc, char** argv) {
                         sids[b] = r.slot;
                         slots[r.slot].last_logits.clear();
                         if (r.temp > 0) any_sample = true;
+                        if (r.sc().has_penalties()) any_pen = true;
                         if (draft_slot == r.slot) draft_slot = -1;
                     }
                     if (g_fast) {
@@ -6506,17 +6970,17 @@ int main(int argc, char** argv) {
                             std::fflush(stderr);
                             ++slots_checked;
                         } else {
-                        const OutMode om = any_sample ? (use_cand ? OutMode::kCand : OutMode::kLogits) : OutMode::kArgmax;
+                        const OutMode om = any_pen ? OutMode::kLogits : (any_sample ? (use_cand ? OutMode::kCand : OutMode::kLogits) : OutMode::kArgmax);
                         std::vector<float> lo;
                         std::vector<int> ag;
                         fast_slots(M, toks.data(), poss.data(), sids.data(), B, om, lo, &ag);
                         for (int b = 0; b < B; ++b) {
                             Req& r = *dec_ok[b];
                             slots[r.slot].hist.push_back(r.pending_tok);
-                            if (r.temp <= 0) {
-                                r.pending_tok = (om == OutMode::kLogits)
-                                                    ? pick_row(lo.data() + (size_t) b * c.n_vocab, r)
-                                                    : ag[b];
+                            if (r.sc().has_penalties() || om == OutMode::kLogits) {
+                                r.pending_tok = pick_row(lo.data() + (size_t) b * c.n_vocab, r);
+                            } else if (r.temp <= 0) {
+                                r.pending_tok = ag[b];
                             } else if (om == OutMode::kCand) {
                                 std::vector<std::pair<float, int>> cd;
                                 if (block_cands(M, b, cd)) {
@@ -6573,28 +7037,34 @@ int main(int argc, char** argv) {
         // goes back to that point instead of the start. Full-layer KV needs nothing: positions rewrite cleanly.
         struct Snap {
             int pos = -1;
-            std::vector<float*> h;   // [layer * 4 + conv]
+            std::vector<std::vector<float>> h;   // [visit * 4 + conv] in host RAM (saves ~29 MiB VRAM)
             std::vector<std::vector<uint8_t>> kv_k, kv_v;
+            std::vector<uint8_t> draft_local;    // drafter local rings + f_rnn at pos (exact rollback/park)
         };
         const size_t kv_elem_b = g_kv_fp8 ? 1 : 2;
+        const size_t draft_loc_b = drafter ? ik2::draft::local_context_bytes(drafter) : 0;
+        int draft_max_pos = 0;   // highest position written to drafter since reset/restore
         std::vector<Snap> snaps(8);
-        for (auto& sn : snaps) {
+        auto ensure_snap = [&](Snap& sn) {
+            if (!sn.h.empty()) return;
+            sn.h.reserve(M.V.size() * 4);
             sn.kv_k.resize(M.V.size());
             sn.kv_v.resize(M.V.size());
+            if (draft_loc_b) sn.draft_local.resize(draft_loc_b);
             for (size_t l = 0; l < M.V.size(); ++l) {   // (l: a visit)
                 auto& Ly = bind_visit(M, (int) l);
-                use_dev(Ly.dev);
                 const size_t cc[4] = {KD, KD, C, C};
-                for (int i = 0; i < 4; ++i) sn.h.push_back(dalloc<float>(3 * cc[i]));
+                for (int i = 0; i < 4; ++i) sn.h.emplace_back(3 * cc[i], 0.0f);
                 if (Ly.sliding && Ly.kv_cap < ctx) {
                     const size_t bytes = (size_t) c.window * KD * kv_elem_b;
                     sn.kv_k[l].resize(bytes);
                     sn.kv_v[l].resize(bytes);
                 }
             }
-        }
+        };
         int snap_next = 0;
         auto snap_copy = [&](Snap& sn, bool save) {
+            ensure_snap(sn);
             const size_t cc[4] = {KD, KD, C, C};
             const cudaMemcpyKind kv_dir = save ? cudaMemcpyDeviceToHost : cudaMemcpyHostToDevice;
             const size_t row_b = (size_t) KD * kv_elem_b;
@@ -6603,8 +7073,8 @@ int main(int argc, char** argv) {
                 use_dev(Ly.dev);
                 float* hs[4] = {Ly.h_k, Ly.h_v, Ly.h_attn, Ly.h_mlp};
                 for (int i = 0; i < 4; ++i) {
-                    float* sv = sn.h[l * 4 + i];
-                    CU(cudaMemcpyAsync(save ? sv : hs[i], save ? hs[i] : sv, 3 * cc[i] * 4, cudaMemcpyDeviceToDevice, g_s));
+                    float* sv = sn.h[l * 4 + i].data();
+                    CU(cudaMemcpyAsync(save ? sv : hs[i], save ? hs[i] : sv, 3 * cc[i] * 4, kv_dir, g_s));
                 }
                 if (sn.pos > 0 && Ly.sliding && Ly.kv_cap < ctx) {
                     const int w = std::min(sn.pos, c.window);
@@ -6629,9 +7099,14 @@ int main(int argc, char** argv) {
                 }
             }
             for (auto& D : g_dev) CU(cudaStreamSynchronize(D.s));
+            if (drafter && !sn.draft_local.empty()) {
+                if (save) ik2::draft::save_local_context(drafter, sn.draft_local.data());
+                else ik2::draft::load_local_context(drafter, sn.draft_local.data());
+            }
         };
         auto reset = [&]() {
             for (auto& sn : snaps) sn.pos = -1;
+            draft_max_pos = 0;
             for (int vis = 0; vis < (int) M.V.size(); ++vis) {
                 Layer& Ly = bind_visit(M, vis);
                 use_dev(Ly.dev);
@@ -6695,6 +7170,7 @@ int main(int argc, char** argv) {
         auto park_live = [&](const Snap& sn, const Park* keep) {
             const double t0 = now(), G = 1073741824.0;
             const int pos = sn.pos;
+            if (drafter && draft_max_pos - pos > ik2::draft::max_cap(drafter)) return;
             const size_t row_b = (size_t) KD * kv_elem_b, cc[4] = {KD, KD, C, C};
             size_t need = drafter ? ik2::draft::context_bytes(drafter, pos) : 0;
             for (int v = 0; v < (int) M.V.size(); ++v)
@@ -6746,7 +7222,7 @@ int main(int argc, char** argv) {
                     use_dev(Ly.dev);
                     for (int i = 0; i < 4; ++i) {
                         p->h[v * 4 + i].resize(3 * cc[i] * 4);
-                        CU(cudaMemcpyAsync(p->h[v * 4 + i].data(), sn.h[v * 4 + i], 3 * cc[i] * 4, cudaMemcpyDeviceToHost, g_s));
+                        std::memcpy(p->h[v * 4 + i].data(), sn.h[v * 4 + i].data(), 3 * cc[i] * 4);
                     }
                     if (ring(v)) {   // (the snapshot's window, in host RAM already)
                         const size_t n = (size_t) std::min(pos, c.window) * row_b;
@@ -6763,7 +7239,8 @@ int main(int argc, char** argv) {
                 for (auto& D : g_dev) CU(cudaStreamSynchronize(D.s));
                 if (drafter) {
                     p->draft.resize(ik2::draft::context_bytes(drafter, pos));
-                    ik2::draft::save_context(drafter, pos, p->draft.data());
+                    ik2::draft::save_context(drafter, pos, p->draft.data(),
+                                             sn.draft_local.empty() ? nullptr : sn.draft_local.data());
                 }
             } catch (const std::bad_alloc&) {
                 std::fprintf(stderr, "ik2 slots: a conversation of %d tokens not kept (no RAM for %.2f GiB)\n", pos, need / G);
@@ -6781,12 +7258,13 @@ int main(int argc, char** argv) {
             const size_t row_b = (size_t) KD * kv_elem_b, cc[4] = {KD, KD, C, C};
             for (auto& sn : snaps) sn.pos = -1;   // (they were the other conversation's)
             Snap& sn = snaps[snap_next];
+            ensure_snap(sn);
             snap_next = (snap_next + 1) % (int) snaps.size();
             for (int v = 0; v < (int) M.V.size(); ++v) {
                 Layer& Ly = bind_visit(M, v);
                 use_dev(Ly.dev);
                 for (int i = 0; i < 4; ++i)
-                    CU(cudaMemcpyAsync(sn.h[v * 4 + i], p.h[v * 4 + i].data(), 3 * cc[i] * 4, cudaMemcpyHostToDevice, g_s));
+                    std::memcpy(sn.h[v * 4 + i].data(), p.h[v * 4 + i].data(), 3 * cc[i] * 4);
                 if (ring(v)) {
                     std::copy(p.kv_k[v].begin(), p.kv_k[v].end(), sn.kv_k[v].begin());
                     std::copy(p.kv_v[v].begin(), p.kv_v[v].end(), sn.kv_v[v].begin());
@@ -6798,8 +7276,12 @@ int main(int argc, char** argv) {
             }
             for (auto& D : g_dev) CU(cudaStreamSynchronize(D.s));
             sn.pos = pos;
+            if (drafter && !p.draft.empty()) {
+                ik2::draft::load_context(drafter, pos, p.draft.data());
+                if (!sn.draft_local.empty()) ik2::draft::save_local_context(drafter, sn.draft_local.data());
+                draft_max_pos = pos;
+            }
             snap_copy(sn, false);   // (the conv histories and sliding windows into the visits; the snapshot stays)
-            if (drafter && !p.draft.empty()) ik2::draft::load_context(drafter, pos, p.draft.data());
             hist = p.ids;
             hist_sig = p.sig;
             last.clear();
@@ -6870,18 +7352,27 @@ int main(int argc, char** argv) {
         // widest window, IK2_DRAFT_ADAPT=0 always that wide
         SpecCtl sctl;
         const bool spec_on = drafter && g_fast && g_block;
-        sctl.wmax = getenv("IK2_DRAFT_WIDTH") ? std::clamp(atoi(getenv("IK2_DRAFT_WIDTH")), 2, kBlockMax) : 5;
+        const int draft_cap = drafter ? ik2::draft::max_cap(drafter) : 0;
+        // IK2_DRAFT_MAX_P: disable speculation at or above this context length (default: drafter's global KV cap,
+        // where truncation lowers acceptance and zero-overhead plain decode is faster and 100% deterministic).
+        const int draft_max_p = drafter
+            ? (getenv("IK2_DRAFT_MAX_P") ? std::max(0, atoi(getenv("IK2_DRAFT_MAX_P"))) : draft_cap)
+            : 0;
+        sctl.wmax = getenv("IK2_DRAFT_WIDTH") ? std::clamp(atoi(getenv("IK2_DRAFT_WIDTH")), 2, kBlockMax) : kBlockMax;
         sctl.adapt = !(getenv("IK2_DRAFT_ADAPT") && !atoi(getenv("IK2_DRAFT_ADAPT")));
         while (next_line(line)) {
             std::istringstream in(line);
             std::string cmd, stops_s, ids_s, emb_path;
-            int max_new = 0, top_k = 0;
-            double temp = 0, top_p = 1;
+            int max_new = 0, top_k = 0, pen_last_n = 64;
+            double temp = 0, top_p = 1, min_p = 0;
+            double pen_rep = 1.0, pen_freq = 0.0, pen_pres = 0.0;
             long long seed = -1;
             in >> cmd;
             if (cmd == "QUIT") {
                 pop_dump();
-                break;
+                std::fflush(stdout);
+                std::fflush(stderr);
+                std::_Exit(0);
             }
             // GENI: GEN with the request's pictures - "GENI <max_new> [key=value ...] <pictures file> <ids>", the file
             // the image encoder's rows (SVE1 records back to back), one row an image token of the ids in order
@@ -6909,7 +7400,12 @@ int main(int argc, char** argv) {
                     const std::string k = w.substr(0, eq), v = w.substr(eq + 1);
                     if (k == "temperature") temp = std::atof(v.c_str());
                     else if (k == "top_p") top_p = std::atof(v.c_str());
+                    else if (k == "min_p") min_p = std::atof(v.c_str());
                     else if (k == "top_k") top_k = std::atoi(v.c_str());
+                    else if (k == "penalty_repeat") pen_rep = std::atof(v.c_str());
+                    else if (k == "penalty_freq") pen_freq = std::atof(v.c_str());
+                    else if (k == "penalty_present") pen_pres = std::atof(v.c_str());
+                    else if (k == "penalty_last_n") pen_last_n = std::atoi(v.c_str());
                     else if (k == "seed") seed = std::atoll(v.c_str());
                 }
                 stops = eos_ids;
@@ -6969,10 +7465,13 @@ int main(int argc, char** argv) {
             }
             if (L < hist.size() || L == ids.size()) {
                 // back to the latest snapshot at or before L that leaves a token to run (one past it is dropped:
-                // its position's state follows from a prefix the request does not share)
+                // its position's state follows from a prefix the request does not share; also verify drafter's global
+                // ring has not overwritten sn.pos since it was captured)
+                const int dcap = drafter ? ik2::draft::max_cap(drafter) : (1 << 30);
                 int best = -1;
                 for (int i = 0; i < (int) snaps.size(); ++i)
                     if (snaps[i].pos >= 0 && snaps[i].pos <= (int) L && snaps[i].pos < (int) ids.size() &&
+                        (!drafter || draft_max_pos - snaps[i].pos <= dcap) &&
                         (best < 0 || snaps[i].pos > snaps[best].pos))
                         best = i;
                 if (L == hist.size() && L == ids.size() && !last.empty()) {
@@ -7030,13 +7529,19 @@ int main(int argc, char** argv) {
                         }
                         const int n = (int) std::min<size_t>(chunk, ids.size() - p0);
                         const bool last_c = p0 + n == ids.size();
+                        const int total_end = (int) ids.size();
+                        const bool want_draft = drafter && total_end < draft_max_p &&
+                                                (last_c || total_end - ((int) p0 + n) < draft_cap);
                         std::vector<float> lo;
+                        g_taps_active = want_draft;
                         forward(M, ids.data() + p0, n, (int) p0, false, last_c ? OutMode::kLogits : OutMode::kNone,
                                 std::string(), lo, nullptr, t_exp);
+                        g_taps_active = true;
                         if (last_c) last = std::move(lo);
-                        if (drafter) {   // (the drafter's context for these positions, from their taps)
-                            ik2::draft::write_context(drafter, g_taps, g_taps_ld, 0, n, (int) p0);
+                        if (want_draft) {   // (the drafter's context for these positions, from their taps)
+                            ik2::draft::write_context(drafter, g_taps, g_taps_ld, 0, n, (int) p0, total_end);
                             if (last_c) ik2::draft::set_f_rnn(drafter, g_taps, g_taps_ld, n - 1);
+                            draft_max_pos = std::max(draft_max_pos, (int) p0 + n);
                         }
                         if (serve_maya && ids.size() - L > (size_t)chunk) {
                             const double ms = (now() - t0) * 1e3;
@@ -7077,40 +7582,29 @@ int main(int argc, char** argv) {
                             "routing %llu, prefetched and unused %llu\n",
                             (unsigned long long) g_src_hist[0], (unsigned long long) g_src_hist[1],
                             (unsigned long long) g_src_hist[2], (unsigned long long) g_src_hist[3]);
-            // softmax(logits / T) over the top_p mass of the 1000 largest of the (logit, token) pairs given (the
-            // whole vocabulary, or the candidates the resident token path found on the device: every logit of the
-            // highest bins that hold 1000 - the same 1000 either way; ties: the lower token first)
+            SampleCfg req_sc;
+            req_sc.temp = temp, req_sc.top_p = top_p, req_sc.min_p = min_p, req_sc.top_k = top_k;
+            req_sc.pen_rep = pen_rep, req_sc.pen_freq = pen_freq, req_sc.pen_pres = pen_pres, req_sc.pen_last_n = pen_last_n;
+            req_sc.rng = &rng;
+            const bool has_pen = req_sc.has_penalties();
+            const bool turn_spec = spec_on && (int) hist.size() < draft_max_p;
+            if (turn_spec) sctl.begin_request((int) hist.size(), temp <= 0);
+            const uint64_t sctl_acc0 = sctl.accepted, sctl_dr0 = sctl.drafted;
             auto pick_top = [&](std::vector<std::pair<float, int>>& cd) -> int {
-                const int kk = std::min((int) cd.size(), top_k > 0 ? std::min(top_k, kCandK) : kCandK);
-                std::partial_sort(cd.begin(), cd.begin() + kk, cd.end(),
-                                  [](const std::pair<float, int>& a2, const std::pair<float, int>& b2) {
-                                      return a2.first > b2.first || (a2.first == b2.first && a2.second < b2.second);
-                                  });
-                std::vector<double> pr(kk);
-                double z = 0;
-                for (int j = 0; j < kk; ++j) z += (pr[j] = std::exp((cd[j].first - cd[0].first) / temp));
-                double acc = 0;
-                int keep = kk;
-                for (int j = 0; j < kk; ++j) {
-                    acc += pr[j] / z;
-                    if (acc >= top_p) {
-                        keep = j + 1;
-                        break;
-                    }
-                }
-                double zk = 0;
-                for (int j = 0; j < keep; ++j) zk += pr[j];
-                double u = std::uniform_real_distribution<double>(0, zk)(rng);
-                for (int j = 0; j < keep; ++j) {
-                    u -= pr[j];
-                    if (u <= 0) return cd[j].second;
-                }
-                return cd[keep - 1].second;
+                const auto dist = sample_dist(cd, req_sc);
+                return sample_from(dist, rng);
             };
             auto pick = [&](const float* r) -> int {
-                if (temp <= 0) return (int) (std::max_element(r, r + c.n_vocab) - r);
+                const float* rp = r;
+                std::vector<float> adj;
+                if (has_pen) {
+                    adj.assign(r, r + c.n_vocab);
+                    apply_penalties_row(adj.data(), c.n_vocab, hist, {}, req_sc);
+                    rp = adj.data();
+                }
+                if (temp <= 0) return (int) (std::max_element(rp, rp + c.n_vocab) - rp);
                 std::vector<std::pair<float, int>> cd(c.n_vocab);
-                for (int v = 0; v < c.n_vocab; ++v) cd[v] = {r[v], v};
+                for (int v = 0; v < c.n_vocab; ++v) cd[v] = {rp[v], v};
                 return pick_top(cd);
             };
             auto pick_cand = [&]() -> int {
@@ -7119,7 +7613,7 @@ int main(int argc, char** argv) {
                 return pick_top(cd);
             };
             // IK2_CAND=0: sampling takes the whole vocabulary's logits from the device every token
-            const bool use_cand = !(getenv("IK2_CAND") && !std::atoi(getenv("IK2_CAND")));
+            const bool use_cand = !has_pen && !(getenv("IK2_CAND") && !std::atoi(getenv("IK2_CAND")));
             bool cand = false;   // the last token's logits came as candidates (g_cand), not in `last`
             const char* reason = "length";
             int n_out = 0;
@@ -7151,7 +7645,7 @@ int main(int argc, char** argv) {
                     break;
                 }
                 if (i + 1 == max_new) break;
-                if (suffix_window && i >= suffix_at) {
+                if (suffix_window && !has_pen && i >= suffix_at) {
                     std::vector<int> next;
                     const int n =
                         verify_suffix(M, hist, tok, max_new - i - 1, stops, next, t_exp, suffix_stats, suffix_sample);
@@ -7179,20 +7673,20 @@ int main(int argc, char** argv) {
                         continue;
                     }
                 }
-                const int B = spec_on ? sctl.choose(std::min(max_new - i - 1, ctx - (int) hist.size())) : 1;
+                const int cur_P = (int) hist.size();
+                const bool step_spec = turn_spec && cur_P < draft_max_p;
+                const int B = (step_spec && !has_pen) ? sctl.choose(std::min(max_new - i - 1, ctx - cur_P), cur_P) : 1;
                 if (B >= 2) {
-                    SampleCfg sc;
-                    sc.temp = temp, sc.top_p = top_p, sc.top_k = top_k, sc.rng = &rng;
                     std::vector<int> next;
                     const double ts = now();
-                    spec_step(M, drafter, tok, (int) hist.size(), B, sc, stops, next);
-                    CU(cudaStreamSynchronize(g_s));
-                    sctl.took_spec(B, (int) next.size() - 1, now() - ts);
+                    spec_step(M, drafter, tok, cur_P, B, req_sc, stops, next);
+                    sctl.took_spec(B, (int) next.size() - 1, now() - ts, cur_P);
                     hist.push_back(tok);
                     for (size_t j = 0; j + 1 < next.size(); ++j) {
                         std::printf(serve_maya ? "T %d\n" : "@TOK %d\n", next[j]);
                         hist.push_back(next[j]);
                     }
+                    draft_max_pos = std::max(draft_max_pos, (int) hist.size());
                     std::fflush(stdout);
                     n_out += (int) next.size() - 1;
                     i += (int) next.size() - 1;
@@ -7207,26 +7701,27 @@ int main(int argc, char** argv) {
                     continue;
                 }
                 const double tp0 = now();
-                if (temp <= 0) {
+                if (temp <= 0 && !has_pen) {
                     std::vector<float> lo;
                     std::vector<int> ag;
-                    forward(M, &tok, 1, (int) hist.size(), false, OutMode::kArgmax, std::string(), lo, &ag, t_exp);
+                    forward(M, &tok, 1, cur_P, false, OutMode::kArgmax, std::string(), lo, &ag, t_exp);
                     greedy_tok = ag[0];
                     last.clear();
                 } else {
                     std::vector<float> lo;
-                    forward(M, &tok, 1, (int) hist.size(), false, use_cand ? OutMode::kCand : OutMode::kLogits,
+                    forward(M, &tok, 1, cur_P, false, use_cand ? OutMode::kCand : OutMode::kLogits,
                             std::string(), lo, nullptr, t_exp);
                     cand = use_cand && g_cand.n >= 0;
                     last = std::move(lo);
                 }
-                if (spec_on) {   // (the drafter's context for the token: its taps, row 0)
-                    ik2::draft::write_context(drafter, g_taps, g_taps_ld, 0, 1, (int) hist.size());
+                if (step_spec) {   // async on g_s: overlaps drafter context update with CPU token emit & next embed
+                    ik2::draft::write_context(drafter, g_taps, g_taps_ld, 0, 1, cur_P);
                     ik2::draft::set_f_rnn(drafter, g_taps, g_taps_ld, 0);
-                    CU(cudaStreamSynchronize(g_s));
-                    sctl.took_plain(now() - tp0);
+                    draft_max_pos = std::max(draft_max_pos, cur_P + 1);
+                    if (!has_pen) sctl.took_plain(now() - tp0, cur_P);
                 }
                 hist.push_back(tok);
+                if (temp <= 0 && has_pen) greedy_tok = pick(last.data());
             }
             if (suffix_stats.forwards)
                 std::fprintf(stderr, "suffix: %d target forwards verified %d inputs, accepted %d/%d proposals\n",
@@ -7235,10 +7730,12 @@ int main(int argc, char** argv) {
                 std::fprintf(stderr, "speculative: %llu windows, %llu of %llu drafts accepted, %llu plain tokens\n",
                              (unsigned long long) sctl.steps, (unsigned long long) sctl.accepted,
                              (unsigned long long) sctl.drafted, (unsigned long long) sctl.plain);
+            const int rep_acc = suffix_stats.accepted + (int) (sctl.accepted - sctl_acc0);
+            const int rep_off = suffix_stats.offered + (int) (sctl.drafted - sctl_dr0);
             if (serve_maya)
                 std::printf("DONE %d %zu %.1f %.1f %s %d %d %d\n", n_out, ids.size(), (t1 - t0) * 1e3,
                             (now() - t1) * 1e3, std::strcmp(reason, "cancelled") == 0 ? "cancel" : reason,
-                            suffix_stats.accepted, suffix_stats.offered, cached);
+                            rep_acc, rep_off, cached);
             else
                 std::printf("@END %s %zu %d %.3f %.3f\n", reason, ids.size(), cached, t1 - t0, now() - t1);
             std::fflush(stdout);
@@ -7270,17 +7767,26 @@ int main(int argc, char** argv) {
         }
         big_end(g_dev[0].W, dev_cache(0), bs);
     } else {
+        const int cli_draft_cap = drafter ? ik2::draft::max_cap(drafter) : 0;
+        const int cli_draft_max_p = drafter
+            ? (getenv("IK2_DRAFT_MAX_P") ? std::max(0, atoi(getenv("IK2_DRAFT_MAX_P"))) : cli_draft_cap)
+            : 0;
         for (int p0 = 0; p0 < (int) prompt.size(); p0 += chunk) {
             const int n = std::min(chunk, (int) prompt.size() - p0);
             const bool last = p0 + n == (int) prompt.size();
+            const int total_end = (int) prompt.size();
+            const bool want_draft = drafter && total_end < cli_draft_max_p &&
+                                    (last || total_end - (p0 + n) < cli_draft_cap);
             const OutMode om = all ? OutMode::kLogits : (!last ? OutMode::kNone : ((gen > 0 || drafter) ? OutMode::kArgmax : OutMode::kNone));
             std::vector<float> lo;
             std::vector<int> ag;
+            g_taps_active = want_draft;
             forward(M, prompt.data() + p0, n, p0, all, om, all ? dump : std::string(), lo, &ag, t_exp);
+            g_taps_active = true;
             if (all) logits.insert(logits.end(), lo.begin(), lo.end());
             else if (last && !ag.empty()) first_best = ag[0];
-            if (drafter) {
-                ik2::draft::write_context(drafter, g_taps, g_taps_ld, 0, n, p0);
+            if (want_draft) {
+                ik2::draft::write_context(drafter, g_taps, g_taps_ld, 0, n, p0, total_end);
                 if (last) ik2::draft::set_f_rnn(drafter, g_taps, g_taps_ld, n - 1);
             }
         }
@@ -7403,33 +7909,38 @@ int main(int argc, char** argv) {
         std::fprintf(stderr, "suffix: %d target forwards verified %d inputs, accepted %d/%d proposals\n",
                      suffix_stats.forwards, suffix_stats.inputs, suffix_stats.accepted, suffix_stats.offered);
     SpecCtl ctl;
-    if (drafter && g_fast && g_block) {
+    if (drafter && g_fast && g_block && !block_check && !verify_check) {
         // (the resident path: the controller picks plain tokens or a window; greedy, as the CLI's generation is)
-        ctl.wmax = getenv("IK2_DRAFT_WIDTH") ? std::clamp(atoi(getenv("IK2_DRAFT_WIDTH")), 2, kBlockMax) : 5;
+        ctl.wmax = getenv("IK2_DRAFT_WIDTH") ? std::clamp(atoi(getenv("IK2_DRAFT_WIDTH")), 2, kBlockMax) : kBlockMax;
         ctl.adapt = !(getenv("IK2_DRAFT_ADAPT") && !atoi(getenv("IK2_DRAFT_ADAPT")));
+        const int cli_draft_max_p = getenv("IK2_DRAFT_MAX_P") ? std::max(0, atoi(getenv("IK2_DRAFT_MAX_P")))
+                                                              : ik2::draft::max_cap(drafter);
+        const bool cli_turn_spec = (int) prompt.size() < cli_draft_max_p;
         int anchor = first_best, P = (int) prompt.size();
+        if (cli_turn_spec) ctl.begin_request(P, true);
         out.push_back(anchor);
         const SampleCfg sc;
         std::vector<int> next;
         while ((int) out.size() < gen && P < ctx) {
             const int room = std::min(gen - (int) out.size(), ctx - P);
-            const int B = ctl.choose(room);
+            const bool step_spec = cli_turn_spec && P < cli_draft_max_p;
+            const int B = step_spec ? ctl.choose(room, P) : 1;
             const double ts = now();
             if (B < 2) {
                 std::vector<float> lo;
                 std::vector<int> ag;
                 forward(M, &anchor, 1, P, false, OutMode::kArgmax, std::string(), lo, &ag, t_exp);
-                ik2::draft::write_context(drafter, g_taps, g_taps_ld, 0, 1, P);
-                ik2::draft::set_f_rnn(drafter, g_taps, g_taps_ld, 0);
-                CU(cudaStreamSynchronize(g_s));
-                ctl.took_plain(now() - ts);
+                if (step_spec) {
+                    ik2::draft::write_context(drafter, g_taps, g_taps_ld, 0, 1, P);
+                    ik2::draft::set_f_rnn(drafter, g_taps, g_taps_ld, 0);
+                    ctl.took_plain(now() - ts, P);
+                }
                 anchor = ag[0], P += 1;
                 out.push_back(anchor);
                 continue;
             }
             spec_step(M, drafter, anchor, P, B, sc, std::vector<int>{}, next);
-            CU(cudaStreamSynchronize(g_s));
-            ctl.took_spec(B, (int) next.size() - 1, now() - ts);
+            ctl.took_spec(B, (int) next.size() - 1, now() - ts, P);
             for (int j = 0; j < (int) next.size() && (int) out.size() < gen; ++j) out.push_back(next[j]);
             P += (int) next.size();
             anchor = next.back();
@@ -7563,10 +8074,10 @@ int main(int argc, char** argv) {
                     (unsigned long long) ctl.steps, (unsigned long long) ctl.drafted, (unsigned long long) ctl.accepted,
                     ctl.steps ? 1.0 + (double) ctl.accepted / ctl.steps : 0.0);
         for (int j = 0; j < kBlockMax; ++j) std::printf(" %llu", (unsigned long long) ctl.hist[j]);
-        std::printf("), %llu plain tokens; a window %.1f ms (widths 2 .. 6:", (unsigned long long) ctl.plain,
-                    ctl.c[std::min(ctl.wmax, kBlockMax)] * 1e3);
-        for (int b = 2; b <= 6; ++b) std::printf(" %.1f", ctl.c[b] * 1e3);
-        std::printf("), a plain token %.1f ms\n", ctl.c_plain * 1e3);
+        std::printf("), %llu plain tokens; a window %.1f ms (widths 2 .. %d:", (unsigned long long) ctl.plain,
+                    ctl.cur_c(std::min(ctl.wmax, kBlockMax)) * 1e3, std::min(ctl.wmax, kBlockMax));
+        for (int b = 2; b <= std::min(ctl.wmax, kBlockMax); ++b) std::printf(" %.1f", ctl.cur_c(b) * 1e3);
+        std::printf("), a plain token %.1f ms\n", ctl.cur_plain() * 1e3);
     }
     if (drafter && n_steps) {
         std::printf("speculative: %d steps, %.2f tokens a step (accepted drafts: ", n_steps,

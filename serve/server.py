@@ -987,7 +987,7 @@ class StrataEngine:
     multi = 0         # READY ... multi=<n> (set per start; the class default for engines built without __init__)
 
     def __init__(self, exe: str, args: list[str], cwd: str | None = None, log: str | None = None,
-                 env: dict | None = None):
+                 env: dict | None = None, on_spawn=None):
         self.spawn = (exe, list(args), cwd, log, env)   # to start it again after it died (issue #27)
         paths = {k: v for k, v in zip(args, args[1:]) if k in ("--native", "--pack")}
         self.model_path = paths.get("--native") or paths.get("--pack", "pack/full")
@@ -1002,6 +1002,8 @@ class StrataEngine:
             models.hy4_note_before_start()
         self.proc = subprocess.Popen([exe, "--serve", *args], cwd=cwd, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                      stderr=self.log, text=True, encoding="utf-8", bufsize=1, env=env)
+        if on_spawn is not None:
+            on_spawn()
         self.max_context = 0
         self.can_stop = False            # the engine honours a STOP line mid-request (READY <ctx> stop)
         self.can_pause = False           # ... and PAUSE: a STOP that keeps the state with what was written (fair slices)
@@ -1858,17 +1860,22 @@ class StrataEngine:
         one it holds, so it gets MAYA_ENGINE_QUIT_S seconds (50; llama-swap's unloadTimeout should exceed it)."""
         wait = float(os.environ.get("MAYA_ENGINE_QUIT_S", "50") or 50)
         self._ask_end()
+        if self.proc.poll() is not None:
+            return
         try:
-            if self.can_stop:                           # a request in flight ends at its next step first: QUIT
-                self.proc.stdin.write("STOP\n")         # alone lets it run to max_tokens before the engine ends
-            self.proc.stdin.write("QUIT\n")
-            self.proc.stdin.flush()
+            try:
+                if self.can_stop:                           # a request in flight ends at its next step first: QUIT
+                    self.proc.stdin.write("STOP\n")         # alone lets it run to max_tokens before the engine ends
+                self.proc.stdin.write("QUIT\n")
+                self.proc.stdin.flush()
+            except (BrokenPipeError, OSError, ValueError):
+                pass
             end = time.monotonic() + wait
             src = getattr(self, "lines", None)          # after start-up the pump thread owns stdout: read its queue
             while self.proc.poll() is None and time.monotonic() < end:
                 if src is not None:
                     try:
-                        line = src.get(timeout=max(0.1, min(1.0, end - time.monotonic())))
+                        line = src.get(timeout=max(0.05, min(0.5, end - time.monotonic())))
                     except queue.Empty:
                         continue
                 else:
@@ -1877,10 +1884,14 @@ class StrataEngine:
                     break
                 if line.startswith("NOTE "):
                     print("[maya] " + line[5:].strip(), flush=True)
-            self.proc.wait(timeout=max(0.1, end - time.monotonic()))
-        except Exception:
+            if self.proc.poll() is None:
+                self.proc.wait(timeout=max(0.1, end - time.monotonic()))
+        except subprocess.TimeoutExpired:
             print(f"[maya] the engine did not end within {wait:.0f} s: stopped", flush=True)
             self.proc.kill()
+        except Exception:
+            if self.proc.poll() is None:
+                self.proc.kill()
 
 
 class Vision:
@@ -3423,7 +3434,8 @@ class Service:
                                        gpu_index=int(getattr(self, "gpu_index", 0) or 0),
                                        gpu_indices=getattr(self, "gpu_indices", None),
                                        amd=getattr(self, "backend", None) == "hip",
-                                       busy=lambda: bool(self.active or self.status.get("busy") or self.status.get("queued")))
+                                       busy=lambda: bool(self.active or self.status.get("busy") or self.status.get("queued")),
+                                       start_watched=False)
             if isinstance(self.engine, StrataEngine):
                 self.engine.gpu_busy = self._gpu_busy     # the stall watchdog's third sign of work
         self.start_queue_watch()
@@ -7282,6 +7294,11 @@ def sampling_defaults_from_config(cfg: dict) -> dict:
 def request_stop(stop: threading.Event, why: str) -> None:
     """The server's stop, once: main() wraps up the request in progress and ends the engine."""
     if not stop.is_set():
+        try:
+            from serve import telemetry
+            telemetry.shutdown()
+        except Exception:
+            pass
         stop.set()
         print(f"[maya] stopping ({why}): the engine ends", flush=True)
 
@@ -7498,9 +7515,19 @@ def main() -> int:
     tpath = Path(a.tokenizer)
     if a.engine == "maya" and not (tpath / "vocab.json").exists():
         ap.error(f"the model's tokenizer is missing ({tpath / 'vocab.json'}); run setup again")
-    if (tpath / "vocab.json").exists():
-        import strata_tokenizer as ST
-        tok = ST.Tokenizer.from_dir(tpath)              # with the pack's own pre-tokenizer (GLM: glm4, #27)
+    tok_box: list = [tok, None]
+    tok_thread = None
+    def _start_tok():
+        nonlocal tok_thread
+        if tok_thread is None and (tpath / "vocab.json").exists():
+            def _load_tok():
+                try:
+                    import strata_tokenizer as ST
+                    tok_box[0] = ST.Tokenizer.from_dir(tpath)  # with the pack's own pre-tokenizer (GLM: glm4, #27)
+                except BaseException as exc:
+                    tok_box[1] = exc
+            tok_thread = threading.Thread(target=_load_tok, daemon=True)
+            tok_thread.start()
     hub = hub_from_config(cfg, a.mcp_config)            # before the minutes of loading: a bad entry stops here
     # the model's own chat template (exported with its tokenizer), else the original model's.  A GLM-5.3-Flash pack's
     # copy is the one its GGUF carried (August's): the template zai-org publishes now renders the same prompts and
@@ -7572,7 +7599,8 @@ def main() -> int:
             #  the figure from then on; the start itself is the same)
             room_card = models.hy4_room_due(cfg)
             eargs = engine_args(cfg) + (["--room-report"] if room_card else [])
-            engine = StrataEngine(cfg["exe"], eargs, cwd=cfg.get("cwd"), log=cfg.get("log"), env=engine_env)
+            engine = StrataEngine(cfg["exe"], eargs, cwd=cfg.get("cwd"), log=cfg.get("log"), env=engine_env,
+                                  on_spawn=_start_tok)
             if room_card:
                 exe_, args_, *rest = engine.spawn             # (a start again: as without the flag)
                 engine.spawn = (exe_, [x for x in args_ if x != "--room-report"], *rest)
@@ -7622,9 +7650,22 @@ def main() -> int:
                       "runs on the CPU", flush=True)
                 vision = Vision(dict(vcfg, gpu=False), log=vlog, env=venv)
     else:
+        _start_tok()
+        if tok_thread is not None:
+            tok_thread.join()
+            if tok_box[1] is not None:
+                raise tok_box[1]
+            tok = tok_box[0]
+            tok_thread = None
         engine, vision, sampling_defaults = MockEngine(tok, a.script or [
             "Thinking about it.</think>\n\nHello from the mock engine."],
             tok_s=float(os.environ.get("MAYA_MOCK_TOK_S") or 0) or None), None, {}
+    _start_tok()
+    if tok_thread is not None:
+        tok_thread.join()
+        if tok_box[1] is not None:
+            raise tok_box[1]
+        tok = tok_box[0]
     svc = Service(engine, tok, template,
                   model_name=cfg.get("model_name", "qwen3.8-flash-next"), vision=vision,
                   sampling_defaults=sampling_defaults,

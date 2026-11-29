@@ -31,7 +31,7 @@ import threading
 import time
 
 HISTORY = 60
-IDLE_S = 3.0      # the sampler's pause while no request runs and nothing has read the numbers lately (else 1 s)
+IDLE_S = 10.0     # the sampler's pause while no request runs and nothing has read the numbers lately (else 1 s)
 WATCH_S = 15.0    # "lately": how long after a GET /metrics (or a request) the sampler keeps its once-a-second pace
 
 
@@ -208,6 +208,9 @@ class _Reader:
 
     def _crashed(self, culprit, why):
         self._stop()
+        if _SHUTDOWN.is_set():
+            self.off = True
+            return
         words = _last_words(list(self.tail))
         if words:
             why = f"{why}; its last words: {words}"
@@ -266,6 +269,21 @@ def _last_words(lines) -> str:
 
 _READER = None
 _READER_LOCK = threading.Lock()
+_SHUTDOWN = threading.Event()
+
+
+def shutdown() -> None:
+    """Signal graceful server shutdown so NVML child exit is quiet and stops cleanly."""
+    _SHUTDOWN.set()
+    with _READER_LOCK:
+        reader = _READER
+    if reader is not None:
+        reader.off = True
+
+
+def reset_shutdown() -> None:
+    """Clear the module shutdown flag (useful for tests or in-process restarts)."""
+    _SHUTDOWN.clear()
 
 
 def _reader() -> _Reader:
@@ -1168,7 +1186,7 @@ class _CpuRamFallback:
 # ------------------------------------------------------------------------------------------------ the sampler
 class Telemetry:
     def __init__(self, extra=None, gpu_index=0, gpu_indices=None, amd=False, reader: _Reader | None = None,
-                 start=True, busy=None):
+                 start=True, busy=None, start_watched=True):
         """`extra()` -> dict of more series to record each second (the server's tok/s).  `gpu_index`: the card the
         engine runs on, numbered as nvidia-smi and NVML number them (by PCI bus); `gpu_indices`: all of them when
         the model is split across several (issue #112) - the gpu_* readings are then their total (memory, power,
@@ -1182,8 +1200,9 @@ class Telemetry:
         returns it to once a second at once."""
         self.extra = extra
         self.busy = busy
-        self.watched_at = time.monotonic()           # (starts watched: the first readings come at the usual pace)
+        self.watched_at = time.monotonic() if start_watched else 0.0
         self._wake = threading.Event()
+        self._stopped = threading.Event()
         self._slow = False
         self.lock = threading.Lock()
         self.now: dict = {}
@@ -1310,9 +1329,15 @@ class Telemetry:
         except Exception:  # noqa: BLE001 - not known: the usual pace
             return 1.0
 
+    def shutdown(self) -> None:
+        """Stop background sampling gracefully during server teardown."""
+        self._stopped.set()
+        shutdown()
+        self._wake.set()
+
     def _loop(self):
         last = time.monotonic()
-        while True:
+        while not (self._stopped.is_set() or _SHUTDOWN.is_set()):
             try:
                 s = self.sample()
             except Exception:  # noqa: BLE001 - a reading that fails is empty this second; the sampler goes on

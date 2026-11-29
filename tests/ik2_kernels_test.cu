@@ -3029,12 +3029,504 @@ void test_experts_pf_nvfp4() {
     }
 }
 
+void test_e4m3_s8() {
+    // Exhaustive bit-exact test over all 256 E4M3FN byte values (all 254 non-NaN values must match exact value = 0 diff)
+    std::vector<uint8_t> bytes(256);
+    for (int i = 0; i < 256; ++i) bytes[i] = (uint8_t) i;
+    uint8_t* din = dev(bytes);
+    float* dout = dev_n<float>(256);
+    k::e4m3_s8_test(din, 256, dout, 0);
+    const auto got = host(dout, 256);
+    int bad = 0;
+    for (int b = 0; b < 256; ++b) {
+        if ((b & 0x7F) == 0x7F) continue;   // NaN (f32_to_e4m3fn saturates, never written)
+        const int s = (b >> 7) & 1, e = (b >> 3) & 15, m = b & 7;
+        const float mag = e == 0 ? std::ldexp((float) m, -9) : std::ldexp((float) (8 + m), e - 10);
+        const float want = s ? -mag : mag;
+        if (got[b] != want) ++bad;
+    }
+    expect_true("e4m3x4_h4_s8 exhaustive 254 non-NaN values bit-exact", bad == 0);
+    cudaFree(din), cudaFree(dout);
+}
+
+void test_round3_kernels() {
+    // 1. draft_attn_f16 & draft_attn_f16_d (online-softmax GQA kernel + device-pos variant, ring wraparound)
+    {
+        const int H = 24, Hkv = 8, R = H / Hkv, D = 128, nq = 8, cap = 512;
+        const float scale = 1.0f / std::sqrt((float) D);
+        const auto q = fvec((size_t) nq * H * D, 0.4f);
+        const auto kb = fvec((size_t) nq * Hkv * D, 0.4f);
+        const auto vb = fvec((size_t) nq * Hkv * D, 0.4f);
+        const auto kc_f = fvec((size_t) cap * Hkv * D, 0.4f);
+        const auto vc_f = fvec((size_t) cap * Hkv * D, 0.4f);
+        std::vector<uint16_t> kc16(kc_f.size()), vc16(vc_f.size());
+        for (size_t i = 0; i < kc_f.size(); ++i) {
+            kc16[i] = f2h_host(kc_f[i]);
+            vc16[i] = f2h_host(vc_f[i]);
+        }
+        float *dq = dev(q), *dkb = dev(kb), *dvb = dev(vb);
+        uint16_t *dkc = dev(kc16), *dvc = dev(vc16);
+        float *dsc = dev_n<float>((size_t) 64 * H * 8 * 130), *dout = dev_n<float>((size_t) nq * H * D);
+        int* dpos = dev_n<int>(1);
+        for (int tc = 0; tc < 3; ++tc) {
+            const int k_hi = tc == 0 ? 16 : tc == 1 ? 260 : 740;
+            const int win = tc == 2 ? 320 : 1024;
+            const int k_lo = std::max(0, k_hi - win);
+            const int nc = k_hi - k_lo, nk = nc + nq;
+            std::vector<double> want((size_t) nq * H * D, 0.0);
+            for (int qi = 0; qi < nq; ++qi) {
+                for (int h = 0; h < H; ++h) {
+                    const int g = h / R;
+                    std::vector<double> sc(nk);
+                    double mx = -1e30;
+                    for (int j = 0; j < nk; ++j) {
+                        double dot = 0.0;
+                        for (int d = 0; d < D; ++d) {
+                            const double qv = q[((size_t) qi * H + h) * D + d];
+                            const double kv = j < nc
+                                ? h2f_host(kc16[((size_t) ((k_lo + j) % cap) * Hkv + g) * D + d])
+                                : kb[((size_t) (j - nc) * Hkv + g) * D + d];
+                            dot += qv * kv;
+                        }
+                        sc[j] = dot * scale;
+                        mx = std::max(mx, sc[j]);
+                    }
+                    double sum = 0.0;
+                    for (int j = 0; j < nk; ++j) sum += (sc[j] = std::exp(sc[j] - mx));
+                    for (int d = 0; d < D; ++d) {
+                        double acc = 0.0;
+                        for (int j = 0; j < nk; ++j) {
+                            const double vv = j < nc
+                                ? h2f_host(vc16[((size_t) ((k_lo + j) % cap) * Hkv + g) * D + d])
+                                : vb[((size_t) (j - nc) * Hkv + g) * D + d];
+                            acc += (sc[j] / sum) * vv;
+                        }
+                        want[((size_t) qi * H + h) * D + d] = acc;
+                    }
+                }
+            }
+            k::draft_attn_f16(dq, dkc, dvc, k_lo, k_hi, dkb, dvb, nq, H, Hkv, scale, dsc, dout, 0, cap);
+            char nm[64];
+            std::snprintf(nm, sizeof nm, "draft_attn_f16 online-softmax k_hi=%d", k_hi);
+            expect(nm, host(dout, want.size()), want, 2e-5, 2e-5);
+            CU(cudaMemcpy(dpos, &k_hi, sizeof(int), cudaMemcpyHostToDevice));
+            k::draft_attn_f16_d(dq, dkc, dvc, dpos, win, tc == 0 ? 2 : 8, dkb, dvb, nq, H, Hkv, scale, dsc, dout, 0, cap);
+            std::snprintf(nm, sizeof nm, "draft_attn_f16_d device-pos k_hi=%d", k_hi);
+            expect(nm, host(dout, want.size()), want, 2e-5, 2e-5);
+        }
+        cudaFree(dq), cudaFree(dkb), cudaFree(dvb), cudaFree(dkc), cudaFree(dvc), cudaFree(dsc), cudaFree(dout), cudaFree(dpos);
+    }
+
+    // 2. bf16_to_f32 + exact-BF16 loop_gates vs FP32 reference
+    {
+        const int T = 4, C = 256, R = 64;
+        auto x = fvec((size_t) T * C, 0.8f), m = fvec((size_t) T * C, 0.8f);
+        auto make_bf_exact = [&](size_t n) {
+            auto v = fvec(n, 0.3f);
+            std::vector<uint16_t> bf(n);
+            for (size_t i = 0; i < n; ++i) {
+                uint32_t u;
+                std::memcpy(&u, &v[i], 4);
+                u &= 0xFFFF0000u;
+                std::memcpy(&v[i], &u, 4);
+                bf[i] = (uint16_t) (u >> 16);
+            }
+            return std::make_pair(v, bf);
+        };
+        auto [D32, Dbf] = make_bf_exact((size_t) R * 2 * C);
+        auto [F32, Fbf] = make_bf_exact((size_t) R * C);
+        auto [G32, Gbf] = make_bf_exact((size_t) R * C);
+        uint16_t *dDbf = dev(Dbf), *dFbf = dev(Fbf), *dGbf = dev(Gbf);
+        float *dx = dev(x), *dm = dev(m), *dD = dev(D32), *dF = dev(F32), *dG = dev(G32);
+        float *dD_exp = dev_n<float>(D32.size());
+        float *dsc = dev_n<float>((size_t) T * (2 * R + 2)), *dy_ref = dev_n<float>((size_t) T * C), *dy_bf = dev_n<float>((size_t) T * C);
+        k::bf16_to_f32(dDbf, Dbf.size(), dD_exp, 0);
+        const auto got_exp = host(dD_exp, D32.size());
+        std::vector<double> want_exp(D32.begin(), D32.end());
+        expect("bf16_to_f32 bit-exact expansion", got_exp, want_exp, 0.0, 0.0);
+        k::LoopGate g_ref{dx, dm, dD, dF, dG, dy_ref, {nullptr, nullptr, nullptr}};
+        k::LoopGate g_bf{dx, dm, nullptr, nullptr, nullptr, dy_bf, {dDbf, dFbf, dGbf}};
+        k::loop_gates(&g_ref, 1, T, C, R, 1e-6f, dsc, 0);
+        k::loop_gates(&g_bf, 1, T, C, R, 1e-6f, dsc, 0);
+        const auto h_ref = host(dy_ref, (size_t) T * C), h_bf = host(dy_bf, (size_t) T * C);
+        std::vector<double> w_ref(h_ref.begin(), h_ref.end());
+        expect("loop_gates compact BF16 vs FP32 exact", h_bf, w_ref, 1e-6, 1e-6);
+        cudaFree(dDbf), cudaFree(dFbf), cudaFree(dGbf), cudaFree(dx), cudaFree(dm), cudaFree(dD), cudaFree(dF),
+            cudaFree(dG), cudaFree(dD_exp), cudaFree(dsc), cudaFree(dy_ref), cudaFree(dy_bf);
+    }
+
+    // 3. unpack_q8_planar + q8_tile_f32 (2-limb TC with MvAlt on small N, bit-exact mv_q8p_block on large N)
+    {
+        const int K = 512, T = 8;
+        // 3a. Small N (N=256 <= 16384): 2-limb Tensor-Core q8_mma_tile_f32 + fused MvAlt parity vs mv_q8p
+        {
+            const int N = 256;
+            const auto raw = rand_blocks(k::kQ8_0, (size_t) N * K);
+            const size_t nblk = (size_t) N * K / 32;
+            std::vector<int8_t> hq_ref((size_t) N * K);
+            std::vector<uint16_t> hd_ref(nblk);
+            for (size_t b = 0; b < nblk; ++b) {
+                std::memcpy(&hd_ref[b], raw.data() + b * 34, 2);
+                std::memcpy(&hq_ref[b * 32], raw.data() + b * 34 + 2, 32);
+            }
+            uint8_t* draw = dev(raw);
+            int8_t* dq = dev_n<int8_t>((size_t) N * K);
+            uint16_t* dd = dev_n<uint16_t>(nblk);
+            k::unpack_q8_planar(draw, nblk, dq, dd, 0);
+            const auto hq_got = host(dq, (size_t) N * K);
+            const auto hd_got = host(dd, nblk);
+            expect_true("unpack_q8_planar bit-exact", hq_got == hq_ref && hd_got == hd_ref);
+
+            const auto x0 = fvec((size_t) T * K, 1.2f);
+            const auto x1 = fvec((size_t) T * K, 1.2f);
+            const auto x2 = fvec((size_t) T * K, 1.2f);
+            float *dx0 = dev(x0), *dx1 = dev(x1), *dx2 = dev(x2);
+            float *dy_tile = dev_n<float>((size_t) T * N), *dy_mv = dev_n<float>((size_t) T * N);
+            for (int t = 0; t < T; ++t)
+                k::mv_q8p_conv(dq, dd, N, K, dx0 + (size_t) t * K, dy_mv + (size_t) t * N, {}, {}, 0,
+                               k::MvAlt{dx1 + (size_t) t * K, 64, 64}, k::MvAlt{dx2 + (size_t) t * K, 128, 64});
+            const auto mv_h = host(dy_mv, (size_t) T * N);
+            for (int tw = 1; tw <= T; ++tw) {
+                k::q8_tile_f32(dq, dd, N, K, dx0, tw, dy_tile, N, 0, k::MvAlt{dx1, 64, 64}, k::MvAlt{dx2, 128, 64});
+                std::vector<double> want(mv_h.begin(), mv_h.begin() + (size_t) tw * N);
+                char nm[96];
+                std::snprintf(nm, sizeof nm, "q8_tile_f32 small-N MvAlt T=%d bit-exact FP32", tw);
+                expect(nm, host(dy_tile, (size_t) tw * N), want, 1e-7, 0.0);
+            }
+            cudaFree(draw), cudaFree(dq), cudaFree(dd), cudaFree(dx0), cudaFree(dx1), cudaFree(dx2),
+                cudaFree(dy_tile), cudaFree(dy_mv);
+        }
+        // 3b. Large N (N=16400 > 3072, LM head path): all T=1..8 (ROWS=4 for T<=4, ROWS=2 for T>=5) bit-exact 0.0 vs mv_q8p
+        {
+            const int N = 16400;
+            const auto raw = rand_blocks(k::kQ8_0, (size_t) N * K);
+            const size_t nblk = (size_t) N * K / 32;
+            uint8_t* draw = dev(raw);
+            int8_t* dq = dev_n<int8_t>((size_t) N * K);
+            uint16_t* dd = dev_n<uint16_t>(nblk);
+            k::unpack_q8_planar(draw, nblk, dq, dd, 0);
+            const auto x = fvec((size_t) T * K, 1.2f);
+            float *dx = dev(x), *dy_tile = dev_n<float>((size_t) T * N), *dy_mv = dev_n<float>((size_t) T * N);
+            for (int t = 0; t < T; ++t) k::mv_q8p(dq, dd, N, K, dx + (size_t) t * K, dy_mv + (size_t) t * N, 0);
+            const auto mv_h = host(dy_mv, (size_t) T * N);
+            for (int tw = 1; tw <= T; ++tw) {
+                k::q8_tile_f32(dq, dd, N, K, dx, tw, dy_tile, N, 0);
+                std::vector<double> want(mv_h.begin(), mv_h.begin() + (size_t) tw * N);
+                char nm[96];
+                std::snprintf(nm, sizeof nm, "q8_tile_f32 large-N T=%d zero-SMEM bit-exact FP32", tw);
+                expect(nm, host(dy_tile, (size_t) tw * N), want, 1e-7, 0.0);
+            }
+            cudaFree(draw), cudaFree(dq), cudaFree(dd), cudaFree(dx), cudaFree(dy_tile), cudaFree(dy_mv);
+        }
+    }
+
+    // 5. attn_flash_fp8 register-unpack 2-block/SM kernel vs attn_flash_f16 exact parity (global + SWA ring, fast=0/1)
+    {
+        auto e4m3_f = [](uint8_t x) -> float {
+            const int s = (x >> 7) & 1, e = (x >> 3) & 15, m = x & 7;
+            const float v = (e == 0) ? (float) m * (1.0f / 512.0f) : std::ldexp(1.0f + (float) m / 8.0f, e - 7);
+            return s ? -v : v;
+        };
+        const int H = 24, KV = 8, D = 128, Tq = 256, extent = 256, KD = KV * D, HD = H * D;
+        struct Fa8Case { int nk, qpos0, window, kv_cap, ns; const char* name; };
+        const Fa8Case cases[] = {
+            {1024, 768, 1 << 30, 0, 3, "attn_flash_fp8 global ns=3"},
+            {1024, 768, 1 << 30, 0, 5, "attn_flash_fp8 global ns=5"},
+            {1280, 1024, 512, 640, 2, "attn_flash_fp8 swa ring ns=2"},
+        };
+        for (const auto& cs : cases) {
+            const int rows = cs.kv_cap > 0 ? cs.kv_cap : cs.nk;
+            std::vector<uint8_t> k8((size_t) rows * KD), v8((size_t) rows * KD);
+            std::vector<uint16_t> k16(k8.size()), v16(v8.size());
+            for (size_t i = 0; i < k8.size(); ++i) {
+                k8[i] = (uint8_t) ((rng() & 0x80) | (rng() % 0x70));
+                v8[i] = (uint8_t) ((rng() & 0x80) | (rng() % 0x70));
+                k16[i] = f2h_host(e4m3_f(k8[i]));
+                v16[i] = f2h_host(e4m3_f(v8[i]));
+            }
+            auto qf = fvec((size_t) Tq * HD, 0.5f);
+            std::vector<uint16_t> q16(qf.size());
+            for (size_t i = 0; i < qf.size(); ++i) q16[i] = f2h_host(qf[i]);
+            auto rq = fvec((size_t) Tq * H * 16, 1.0f), relp = fvec((size_t) extent * 16, 0.2f), sink = fvec((size_t) Tq * H, 1.0f);
+            uint8_t *dk8 = dev(k8), *dv8 = dev(v8);
+            uint16_t *dk16 = dev(k16), *dv16 = dev(v16), *dq = dev(q16);
+            float *drq = dev(rq), *drelp = dev(relp), *dsink = dev(sink);
+            float *do8 = dev_n<float>((size_t) Tq * HD), *do16 = dev_n<float>((size_t) Tq * HD);
+            const size_t scr = (size_t) 8 * Tq * H * (D + 2);
+            float* dscr = dev_n<float>(scr);
+            const float sc = 1.0f / std::sqrt((float) D) * 0.0625f;
+            for (int fast = 0; fast <= 1; ++fast) {
+                k::attn_flash_fast(fast);
+                k::attn_flash_fp8(dq, HD, dk8, dv8, cs.kv_cap, H, KV, D, Tq, cs.qpos0, sc, 1.0f / 32.0f, nullptr, extent,
+                                  cs.window, dsink, do8, HD, dscr, scr, cs.ns, 0, nullptr, drq, drelp);
+                k::attn_flash_f16(dq, HD, dk16, dv16, cs.kv_cap, H, KV, D, Tq, cs.qpos0, sc, nullptr, extent, cs.window,
+                                  dsink, do16, HD, dscr, scr, cs.ns, 0, nullptr, drq, drelp);
+                const auto h8 = host(do8, (size_t) Tq * HD), h16 = host(do16, (size_t) Tq * HD);
+                std::vector<double> w16(h16.size());
+                for (size_t i = 0; i < h16.size(); ++i) w16[i] = (double) h16[i] * (1.0 / 32.0);
+                char nm[96];
+                std::snprintf(nm, sizeof nm, "%s fast=%d", cs.name, fast);
+                expect(nm, h8, w16, 1e-6, 1e-6);
+            }
+            k::attn_flash_fast(0);
+            cudaFree(dk8), cudaFree(dv8), cudaFree(dk16), cudaFree(dv16), cudaFree(dq), cudaFree(drq), cudaFree(drelp),
+                cudaFree(dsink), cudaFree(do8), cudaFree(do16), cudaFree(dscr);
+        }
+    }
+}
+
+void test_round5_kernels() {
+    auto f2bf_host = [](float f) -> uint16_t {
+        uint32_t u;
+        std::memcpy(&u, &f, 4);
+        u += 0x7FFFu + ((u >> 16) & 1u);
+        return (uint16_t) (u >> 16);
+    };
+    auto bf2f_host = [](uint16_t b) -> float {
+        const uint32_t u = (uint32_t) b << 16;
+        float f;
+        std::memcpy(&f, &u, 4);
+        return f;
+    };
+
+    // 1. argmax_gemv_q8 vs CPU reference (vec8 + tail non-multiple of 8, base, bias_f16, and exact tie-breaking)
+    {
+        const int R = 64;
+        for (int n : {123, 8197}) {
+            const int ld = (n + 7) & ~7;
+            std::vector<int8_t> W((size_t) R * ld, 0);
+            for (int r = 0; r < R; ++r)
+                for (int v = 0; v < n; ++v) W[(size_t) r * ld + v] = (int8_t) ((int) (rng() % 255) - 127);
+            const auto row_scale = fvec(R, 0.08f);
+            const auto x = fvec(R, 1.0f);
+            const auto base = fvec(ld, 2.0f);
+            std::vector<uint16_t> bias(ld, 0);
+            for (int v = 0; v < n; ++v) bias[v] = f2h_host(((float) (rng() % 2001) - 1000.0f) * 1e-3f);
+            // Force a sharp winner in the tail for n=123, and exact tie (lower index wins) check
+            if (n == 123) {
+                std::vector<int8_t> Wtie((size_t) R * ld, 0);
+                std::vector<float> btie(ld, 1.0f);
+                btie[17] = 5.0f;
+                btie[89] = 5.0f;
+                int8_t* dWt = dev(Wtie);
+                float *dst = dev(row_scale), *dxt = dev(x), *dbt = dev(btie);
+                int* dout = dev_n<int>(1);
+                k::argmax_gemv_q8(dWt, ld, dst, dxt, dbt, nullptr, R, n, dout, 0);
+                const int got_tie = host(dout, 1)[0];
+                expect_true("argmax_gemv_q8 tie-break lower index", got_tie == 17);
+                cudaFree(dWt), cudaFree(dst), cudaFree(dxt), cudaFree(dbt), cudaFree(dout);
+            }
+            int8_t* dW = dev(W);
+            float *ds = dev(row_scale), *dx = dev(x), *db = dev(base);
+            uint16_t* dbias = dev(bias);
+            int* dout = dev_n<int>(1);
+            k::argmax_gemv_q8(dW, ld, ds, dx, db, dbias, R, n, dout, 0);
+            const int got = host(dout, 1)[0];
+            double best = -1e30;
+            int want = 0;
+            for (int v = 0; v < n; ++v) {
+                double acc = (double) base[v] + (double) __half2float(__ushort_as_half(bias[v]));
+                for (int r = 0; r < R; ++r) acc += (double) W[(size_t) r * ld + v] * ((double) x[r] * (double) row_scale[r]);
+                if (acc > best) best = acc, want = v;
+            }
+            char nm[80];
+            std::snprintf(nm, sizeof nm, "argmax_gemv_q8 n=%d matches CPU ref", n);
+            expect_true(nm, got == want);
+            cudaFree(dW), cudaFree(ds), cudaFree(dx), cudaFree(db), cudaFree(dbias), cudaFree(dout);
+        }
+    }
+
+    // 2. experts_down_mma_combine_conv vs separate experts_down_mma + moe_combine_conv (0.0 ULP exact + self-reset sync_d)
+    {
+        const int S = 8, C = 512, F = 256;
+        const size_t eb_d = (size_t) C * (F / 64) * 36;
+        std::vector<uint8_t> blobs((size_t) S * eb_d);
+        for (int s = 0; s < S; ++s) {
+            auto blk = rand_blocks(k::kNVFP4, (size_t) C * F);
+            std::memcpy(blobs.data() + (size_t) s * eb_d, blk.data(), eb_d);
+        }
+        uint8_t* dblobs = dev(blobs);
+        std::vector<const uint8_t*> ptrs(S);
+        for (int s = 0; s < S; ++s) ptrs[s] = dblobs + (size_t) s * eb_d;
+        const uint8_t** dptrs = dev(ptrs);
+        const auto hf = fvec((size_t) S * F, 0.5f);
+        std::vector<uint16_t> h16(hf.size());
+        for (size_t i = 0; i < hf.size(); ++i) h16[i] = f2h_host(hf[i]);
+        const auto wt = fvec(S, 0.3f);
+        const auto hist0 = fvec((size_t) 3 * C, 0.7f);
+        const auto conv_w = fvec((size_t) C * 4, 0.5f);
+        const auto res = fvec(C, 0.9f);
+        std::vector<int> inv(S);
+        for (int s = 0; s < S; ++s) inv[s] = s;
+        uint16_t* dh = dev(h16);
+        float *dwt = dev(wt), *dcw = dev(conv_w), *dres = dev(res);
+        int* dinv = dev(inv);
+        float *dy_ref = dev_n<float>((size_t) S * C), *dy_fus = dev_n<float>((size_t) S * C);
+        float *dhist_ref = dev(hist0), *dhist_fus = dev(hist0);
+        float *dout_ref = dev_n<float>(C), *dout_fus = dev_n<float>(C);
+        int* dsync = dev_n<int>(C / 16);
+        CU(cudaMemset(dsync, 0, (size_t) (C / 16) * sizeof(int)));
+        // Run 2 consecutive steps to verify self-resetting atomic counter sync_d returns to 0 cleanly
+        for (int step = 0; step < 2; ++step) {
+            k::experts_down_mma(dptrs, S, 0, dh, C, F, dy_ref, 0);
+            k::moe_combine_conv(dy_ref, dinv, dwt, S, C, dhist_ref, dcw, dres, dout_ref, 0);
+            k::experts_down_mma_combine_conv(dptrs, S, 0, dh, C, F, dy_fus, dwt, dhist_fus, dcw, dres, dout_fus, dsync, 0);
+            const auto ref_o = host(dout_ref, C), fus_o = host(dout_fus, C);
+            const auto ref_h = host(dhist_ref, (size_t) 3 * C), fus_h = host(dhist_fus, (size_t) 3 * C);
+            const auto sync_h = host(dsync, C / 16);
+            bool sync_zero = true;
+            for (int v : sync_h) if (v != 0) sync_zero = false;
+            char nm[80];
+            std::snprintf(nm, sizeof nm, "experts_down_mma_combine_conv step=%d out exact", step);
+            expect(nm, fus_o, std::vector<double>(ref_o.begin(), ref_o.end()), 1e-7, 0.0);
+            std::snprintf(nm, sizeof nm, "experts_down_mma_combine_conv step=%d hist exact", step);
+            expect(nm, fus_h, std::vector<double>(ref_h.begin(), ref_h.end()), 1e-7, 0.0);
+            std::snprintf(nm, sizeof nm, "experts_down_mma_combine_conv step=%d sync_d reset", step);
+            expect_true(nm, sync_zero);
+        }
+        cudaFree(dblobs), cudaFree(dptrs), cudaFree(dh), cudaFree(dwt), cudaFree(dcw), cudaFree(dres), cudaFree(dinv),
+            cudaFree(dy_ref), cudaFree(dy_fus), cudaFree(dhist_ref), cudaFree(dhist_fus), cudaFree(dout_ref),
+            cudaFree(dout_fus), cudaFree(dsync);
+    }
+
+    // 3. draft_mv_bf16_block (T=1..4) and draft_mv_bf16_bf16 vs CPU reference
+    {
+        const int N = 134, K = 512, ldy = 144;
+        const auto wf = fvec((size_t) N * K, 0.8f);
+        std::vector<uint16_t> wb(wf.size());
+        for (size_t i = 0; i < wf.size(); ++i) wb[i] = f2bf_host(wf[i]);
+        uint16_t* dw = dev(wb);
+        for (int T = 1; T <= 4; ++T) {
+            const auto x = fvec((size_t) T * K, 1.1f);
+            float *dx = dev(x), *dy = dev_n<float>((size_t) T * ldy);
+            k::draft_mv_bf16_block(dw, N, K, dx, T, dy, ldy, 0);
+            const auto yh = host(dy, (size_t) T * ldy);
+            std::vector<float> got((size_t) T * N);
+            std::vector<double> want((size_t) T * N);
+            for (int t = 0; t < T; ++t) {
+                for (int r = 0; r < N; ++r) {
+                    got[(size_t) t * N + r] = yh[(size_t) t * ldy + r];
+                    double acc = 0.0;
+                    for (int c = 0; c < K; ++c) acc += (double) bf2f_host(wb[(size_t) r * K + c]) * (double) x[(size_t) t * K + c];
+                    want[(size_t) t * N + r] = acc;
+                }
+            }
+            char nm[80];
+            std::snprintf(nm, sizeof nm, "draft_mv_bf16_block T=%d vs CPU ref", T);
+            expect(nm, got, want, 1e-5, 1e-4);
+            cudaFree(dx), cudaFree(dy);
+        }
+        {
+            const auto xf = fvec(K, 1.1f);
+            std::vector<uint16_t> xb(K);
+            for (int c = 0; c < K; ++c) xb[c] = f2bf_host(xf[c]);
+            uint16_t* dxb = dev(xb);
+            float* dy = dev_n<float>(N);
+            k::draft_mv_bf16_bf16(dw, N, K, dxb, dy, 0);
+            std::vector<double> want(N);
+            for (int r = 0; r < N; ++r) {
+                double acc = 0.0;
+                for (int c = 0; c < K; ++c) acc += (double) bf2f_host(wb[(size_t) r * K + c]) * (double) bf2f_host(xb[c]);
+                want[r] = acc;
+            }
+            expect("draft_mv_bf16_bf16 vs CPU ref", host(dy, N), want, 1e-5, 1e-4);
+            cudaFree(dxb), cudaFree(dy);
+        }
+        cudaFree(dw);
+    }
+
+    // 4. draft_ctx_kv_store vs CPU reference (RMSNorm + NeoX RoPE + V store), including ring-wrap (pos0+t >= cap)
+    //    and 130K position Cody-Waite range reduction accuracy, for both FP16 and FP32 caches
+    {
+        const int KV = 4, D = 128, KD = KV * D, cap = 16, m = 5;
+        const float eps = 1e-6f, theta = 1e6f;
+        const auto kn = fvec(D, 1.5f);
+        float* dkn = dev(kn);
+        for (int pos0 : {13, 130014}) {   // 13+4=17 wraps cap=16; 130014 tests 130K Cody-Waite + ring wrap!
+            const auto kd = fvec((size_t) m * KD, 1.2f);
+            const auto vd = fvec((size_t) m * KD, 1.2f);
+            float *dkd = dev(kd), *dvd = dev(vd);
+            int* dpos = dev(std::vector<int>{pos0});
+            std::vector<double> want_k((size_t) cap * KD, 0.0), want_v((size_t) cap * KD, 0.0);
+            for (int t = 0; t < m; ++t) {
+                const int p = pos0 + t, at = p % cap;
+                for (int h = 0; h < KV; ++h) {
+                    const size_t soff = (size_t) t * KD + (size_t) h * D;
+                    const size_t doff = (size_t) at * KD + (size_t) h * D;
+                    double sq = 0.0;
+                    for (int d = 0; d < D; ++d) sq += (double) kd[soff + d] * (double) kd[soff + d];
+                    const double rs = 1.0 / std::sqrt(sq / (double) D + (double) eps);
+                    double sv[D];
+                    for (int d = 0; d < D; ++d) {
+                        sv[d] = (double) kd[soff + d] * rs * (double) kn[d];
+                        want_v[doff + d] = (double) vd[soff + d];
+                    }
+                    for (int d = 0; d < 64; ++d) {
+                        const double inv = std::pow((double) theta, -2.0 * (double) d / (double) D);
+                        const double ang = (double) p * inv;
+                        const double cs = std::cos(ang), sn = std::sin(ang);
+                        want_k[doff + d] = sv[d] * cs - sv[d + 64] * sn;
+                        want_k[doff + d + 64] = sv[d + 64] * cs + sv[d] * sn;
+                    }
+                }
+            }
+            // FP32 cache path
+            float *dkc32 = dev_n<float>((size_t) cap * KD), *dvc32 = dev_n<float>((size_t) cap * KD);
+            CU(cudaMemset(dkc32, 0, (size_t) cap * KD * sizeof(float)));
+            CU(cudaMemset(dvc32, 0, (size_t) cap * KD * sizeof(float)));
+            k::draft_ctx_kv_store(dkd, dvd, dkn, dpos, m, cap, KV, eps, theta, nullptr, nullptr, dkc32, dvc32, 0);
+            char nm[96];
+            std::snprintf(nm, sizeof nm, "draft_ctx_kv_store F32 K ring-wrap pos0=%d", pos0);
+            expect(nm, host(dkc32, (size_t) cap * KD), want_k, 1e-4, 1e-4);
+            std::snprintf(nm, sizeof nm, "draft_ctx_kv_store F32 V ring-wrap pos0=%d", pos0);
+            expect(nm, host(dvc32, (size_t) cap * KD), want_v, 1e-6, 1e-6);
+            // FP16 cache path
+            uint16_t *dkc16 = dev_n<uint16_t>((size_t) cap * KD), *dvc16 = dev_n<uint16_t>((size_t) cap * KD);
+            CU(cudaMemset(dkc16, 0, (size_t) cap * KD * sizeof(uint16_t)));
+            CU(cudaMemset(dvc16, 0, (size_t) cap * KD * sizeof(uint16_t)));
+            k::draft_ctx_kv_store(dkd, dvd, dkn, dpos, m, cap, KV, eps, theta, dkc16, dvc16, nullptr, nullptr, 0);
+            const auto hk16 = host(dkc16, (size_t) cap * KD), hv16 = host(dvc16, (size_t) cap * KD);
+            std::vector<float> fk16(hk16.size()), fv16(hv16.size());
+            for (size_t i = 0; i < hk16.size(); ++i)
+                fk16[i] = __half2float(__ushort_as_half(hk16[i])), fv16[i] = __half2float(__ushort_as_half(hv16[i]));
+            std::snprintf(nm, sizeof nm, "draft_ctx_kv_store F16 K ring-wrap pos0=%d", pos0);
+            expect(nm, fk16, want_k, 2e-3, 2e-3);
+            std::snprintf(nm, sizeof nm, "draft_ctx_kv_store F16 V ring-wrap pos0=%d", pos0);
+            expect(nm, fv16, want_v, 1e-3, 1e-3);
+            cudaFree(dkd), cudaFree(dvd), cudaFree(dpos), cudaFree(dkc32), cudaFree(dvc32), cudaFree(dkc16), cudaFree(dvc16);
+        }
+        cudaFree(dkn);
+    }
+
+    // 5. rms_multi(T=8) vs separate rms() calls (0.0 ULP exact)
+    {
+        const int T = 8, D = 512;
+        const float eps = 1e-6f;
+        const auto x0 = fvec((size_t) T * D, 1.3f), x1 = fvec((size_t) T * D, 1.3f), x2 = fvec((size_t) T * D, 1.3f);
+        const auto w0 = fvec(D, 1.0f), w1 = fvec(D, 1.0f), w2 = fvec(D, 1.0f);
+        float *dx0 = dev(x0), *dx1 = dev(x1), *dx2 = dev(x2), *dw0 = dev(w0), *dw1 = dev(w1), *dw2 = dev(w2);
+        float *ym0 = dev_n<float>((size_t) T * D), *ym1 = dev_n<float>((size_t) T * D), *ym2 = dev_n<float>((size_t) T * D);
+        float *yr0 = dev_n<float>((size_t) T * D), *yr1 = dev_n<float>((size_t) T * D), *yr2 = dev_n<float>((size_t) T * D);
+        k::rms_multi(k::RmsJobs{{dx0, dx1, dx2}, {dw0, dw1, dw2}, {ym0, ym1, ym2}}, 3, D, eps, 0, T);
+        k::rms(dx0, dw0, T, D, eps, yr0, 0);
+        k::rms(dx1, dw1, T, D, eps, yr1, 0);
+        k::rms(dx2, dw2, T, D, eps, yr2, 0);
+        const auto r0 = host(yr0, (size_t) T * D), r1 = host(yr1, (size_t) T * D), r2 = host(yr2, (size_t) T * D);
+        expect("rms_multi T=8 job0 exact", host(ym0, (size_t) T * D), std::vector<double>(r0.begin(), r0.end()), 1e-7, 0.0);
+        expect("rms_multi T=8 job1 exact", host(ym1, (size_t) T * D), std::vector<double>(r1.begin(), r1.end()), 1e-7, 0.0);
+        expect("rms_multi T=8 job2 exact", host(ym2, (size_t) T * D), std::vector<double>(r2.begin(), r2.end()), 1e-7, 0.0);
+        cudaFree(dx0), cudaFree(dx1), cudaFree(dx2), cudaFree(dw0), cudaFree(dw1), cudaFree(dw2),
+            cudaFree(ym0), cudaFree(ym1), cudaFree(ym2), cudaFree(yr0), cudaFree(yr1), cudaFree(yr2);
+    }
+}
+
 int main() {
     int dev_count = 0;
     CU(cudaGetDeviceCount(&dev_count));
     cudaDeviceProp p{};
     CU(cudaGetDeviceProperties(&p, 0));
     std::printf("ik2_kernels_test on %s (sm_%d%d)\n", p.name, p.major, p.minor);
+    test_e4m3_s8();
     test_rms();
     test_l2clip();
     test_conv();
@@ -3064,6 +3556,8 @@ int main() {
     test_conv_slots();
     test_attn_slots();
     test_experts_pf_nvfp4();
+    test_round3_kernels();
+    test_round5_kernels();
     std::printf(g_fail ? "FAILED: %d check(s)\n" : "all passed\n", g_fail);
     return g_fail ? 1 : 0;
 }

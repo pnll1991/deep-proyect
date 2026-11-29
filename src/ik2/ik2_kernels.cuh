@@ -27,7 +27,7 @@ struct RmsJobs {
     const float* w[3];
     float* y[3];
 };
-void rms_multi(const RmsJobs& jobs, int n, int D, float eps, cudaStream_t s);
+void rms_multi(const RmsJobs& jobs, int n, int D, float eps, cudaStream_t s, int T = 1);
 /// Fused RMSNorm + FP16 output (and optional F32 output y32 if non-null; y32 may alias x).
 void rms_f16(const float* x, const float* w, int rows, int D, float eps, uint16_t* y16, float* y32, cudaStream_t s);
 
@@ -206,6 +206,9 @@ void experts_gate_up_swiglu_mma(const uint8_t* const* blob, int S, size_t eb0, c
                                 const float* sg, const float* su, float gcap, float ucap, uint16_t* h, cudaStream_t s);
 void experts_down_mma(const uint8_t* const* blob, int S, size_t off_down, const uint16_t* h, int C, int F, float* y,
                       cudaStream_t s);
+void experts_down_mma_combine_conv(const uint8_t* const* blob, int S, size_t off_down, const uint16_t* h, int C, int F,
+                                   float* y, const float* wt, float* mlp_hist, const float* mlp_w, const float* mlp_res,
+                                   float* mlp_out, int* sync_d, cudaStream_t s);
 void experts_down(const uint8_t* const* blob, int S, int ty_down, size_t off_down, const uint16_t* h, int C, int F,
                   float* y, cudaStream_t s);
 
@@ -286,6 +289,8 @@ void attn_decode_fp8(const float* q, const float* r, const float* sink, const ui
 void unpack_kv_fp8_to_f16(const uint8_t* kc, const uint8_t* vc, int kv_cap, int k0, int nk, int KD,
                           float k_inv_scale, float v_inv_scale, uint16_t* k_out16, uint16_t* v_out16,
                           cudaStream_t s, const int* page_table = nullptr);
+/// Unit test helper: decode n E4M3FN bytes (n multiple of 4) via 4-op scaled FP8->FP16 * inv_scale into F32 out.
+void e4m3_s8_test(const uint8_t* in, int n, float* out, cudaStream_t s);
 
 // ---- the resident token path: every expert in VRAM (found on the device), the position read on the device, so a
 // token needs nothing from the host between its embedding and its logits and its launches replay as one CUDA graph
@@ -314,6 +319,9 @@ struct MvAlt {
 };
 void q8_tile(const int8_t* q, const uint16_t* d, int N, int K, const uint16_t* x, int T, float* y, int ldy,
              cudaStream_t s);
+void q8_tile_f32(const int8_t* q, const uint16_t* d, int N, int K, const float* x, int T, float* y, int ldy,
+                 cudaStream_t s, const MvAlt& a0 = MvAlt{}, const MvAlt& a1 = MvAlt{});
+void unpack_q8_planar(const uint8_t* raw, size_t n_blocks, int8_t* q, uint16_t* d, cudaStream_t s);
 void mv_q8p_conv(const int8_t* q, const uint16_t* d, int N, int K, const float* x, float* y, const MvConv& c0,
                  const MvConv& c1, cudaStream_t s, const MvAlt& a0 = MvAlt{}, const MvAlt& a1 = MvAlt{});
 void decode_q8p_f16(const int8_t* q, const uint16_t* d, size_t n, uint16_t* out, cudaStream_t s);
@@ -386,6 +394,8 @@ void attn_decode_mma_fp8(const uint16_t* q16, const float* r, const float* sink,
 void conv_hist_after(const float* old, const float* x, int T, int C, float* hist, cudaStream_t s);
 /// BF16 copies of n values (nearest even).
 void to_bf16(const float* x, size_t n, uint16_t* y, cudaStream_t s);
+/// Exact BF16 -> FP32 expansion (upper 16 bits, zero loss for exact-BF16 weights).
+void bf16_to_f32(const uint16_t* x, size_t n, float* y, cudaStream_t s);
 /// out [rows][C] = rms(sum_k alpha[k] x[k][row]) * w: x's taps n_tap apart (tap_stride floats), alpha (device) [n_tap].
 void mix_rms(const float* x, int n_tap, size_t tap_stride, int rows, int C, const float* alpha, const float* w,
              float eps, float* out, cudaStream_t s);
@@ -401,6 +411,10 @@ void draft_attn(const float* q, const float* kc, const float* vc, int k_lo, int 
 void draft_attn_f16(const float* q, const uint16_t* kc, const uint16_t* vc, int k_lo, int k_hi, const float* kb,
                     const float* vb, int nq, int H, int Hkv, float scale, float* scratch, float* out, cudaStream_t s,
                     int cap);
+/// ... CUDA-graph-capturable variant: k_hi = *pos_d, k_lo = max(0, k_hi - window), fixed S splits.
+void draft_attn_f16_d(const float* q, const uint16_t* kc, const uint16_t* vc, const int* pos_d, int window, int S,
+                      const float* kb, const float* vb, int nq, int H, int Hkv, float scale, float* scratch,
+                      float* out, cudaStream_t s, int cap);
 /// out [T][F] BF16 = silu(gu[t][f]) * gu[t][F + f] (gu [T][2 F] F32: gate's then up's).
 void silu_mul_bf16(const float* gu, int T, int F, uint16_t* out, cudaStream_t s);
 /// The Markov head's input [state (R); emb[prev] (R, BF16 table); hidden (C); f (C)] as BF16 into out [2 R + 2 C].
@@ -417,6 +431,18 @@ void argmax_rows(const float* x, int ld, int n_rows, int n_cols, int* out, cudaS
 /// x is [R] F32, base (optional) is [n] F32, bias_f16 (optional) is [n] FP16.  Ties: the lower index.
 void argmax_gemv_f16(const uint16_t* W, int ld, const float* x, const float* base, const uint16_t* bias_f16,
                      int R, int n, int* out, cudaStream_t s);
+/// Per-row quantized INT8 variant of argmax_gemv_f16 (halves Markov fold_w VRAM & DRAM reads for drafter proposals):
+/// *out = argmax over v < n of (base[v] + bias_f16[v] + sum_{r<R} (W_q8[r * ld + v] * row_scale[r]) * x[r]).
+void argmax_gemv_q8(const int8_t* W_q8, int ld, const float* row_scale, const float* x, const float* base,
+                    const uint16_t* bias_f16, int R, int n, int* out, cudaStream_t s);
+/// Drafter BF16 weight x FP32 activation block GEMV (T = 1..4, K multiple of 8): replaces to_bf16 + cuBLAS M=1..4.
+void draft_mv_bf16_block(const uint16_t* w, int N, int K, const float* x, int T, float* y, int ldy, cudaStream_t s);
+/// Drafter BF16 weight x BF16 vector GEMV (T = 1, K multiple of 8): Markov RNN projection without cuBLAS M=1 overhead.
+void draft_mv_bf16_bf16(const uint16_t* w, int N, int K, const uint16_t* x, float* y, cudaStream_t s);
+/// Drafter fused K RMSNorm + NeoX RoPE + ring-wrapped K/V store (FP16 if kc16 non-null, else FP32), driven by device pos0.
+void draft_ctx_kv_store(const float* kd, const float* vd, const float* k_norm, const int* pos0_d, int m, int cap,
+                        int KV, float eps, float theta, uint16_t* kc16, uint16_t* vc16, float* kc32, float* vc32,
+                        cudaStream_t s);
 
 // ---- the weights' decodes (ggml's block types; values exactly ggml's dequantize_row_*, then rounded to the output)
 
