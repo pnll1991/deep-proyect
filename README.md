@@ -1,6 +1,6 @@
 <div align="center">
 
-# `pproyect`
+# `pproyecto inkling mini`
 
 ### Motor de inferencia CUDA de alto rendimiento para **Inkling 2 Mini (26B Looped MoE)** en una sola GPU de 24 GB
 

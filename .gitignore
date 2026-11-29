@@ -40,7 +40,7 @@ td.log
 /maya-*.json
 /maya-*.json.prev
 /.maya-switch.json
-/token-savings.json*
+token-savings.json*
 /vision-memory.json
 /answers/
 /run-maya-*.sh
