@@ -27,7 +27,10 @@ td.log
 /.venv/
 /build/
 /third_party/llama.cpp/
+/models
 /models/
+/ik2
+/ik2/
 /packs/
 /mtp/
 /run-*.bat
