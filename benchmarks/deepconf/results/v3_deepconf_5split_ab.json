@@ -1,0 +1,58 @@
+{
+  "v1_ok": 4,
+  "v3_ok": 5,
+  "v1_toks": 64959,
+  "v3_toks": 43175,
+  "rows": [
+    {
+      "key": "physics:0",
+      "gold": "I",
+      "v1_ok": true,
+      "v1_toks": 11013,
+      "v3_ans": "I",
+      "v3_ok": true,
+      "v3_toks": 9558,
+      "elapsed_s": 88.0
+    },
+    {
+      "key": "philosophy:16",
+      "gold": "I",
+      "v1_ok": true,
+      "v1_toks": 7987,
+      "v3_ans": "I",
+      "v3_ok": true,
+      "v3_toks": 7943,
+      "elapsed_s": 77.1
+    },
+    {
+      "key": "law:16",
+      "gold": "G",
+      "v1_ok": true,
+      "v1_toks": 12425,
+      "v3_ans": "G",
+      "v3_ok": true,
+      "v3_toks": 11879,
+      "elapsed_s": 103.8
+    },
+    {
+      "key": "health:16",
+      "gold": "A",
+      "v1_ok": false,
+      "v1_toks": 11084,
+      "v3_ans": "A",
+      "v3_ok": true,
+      "v3_toks": 3712,
+      "elapsed_s": 34.1
+    },
+    {
+      "key": "economics:16",
+      "gold": "E",
+      "v1_ok": true,
+      "v1_toks": 22450,
+      "v3_ans": "E",
+      "v3_ok": true,
+      "v3_toks": 10083,
+      "elapsed_s": 86.2
+    }
+  ]
+}

@@ -1,0 +1,20 @@
+{
+  "elapsed_total_s": 1845.0,
+  "fails_tested": 13,
+  "rescued": 2,
+  "rescued_keys": [
+    "business:16",
+    "health:16"
+  ],
+  "oracle_hits_among_13": 4,
+  "oracle_keys": [
+    "business:16",
+    "health:16",
+    "law:0",
+    "law:4"
+  ],
+  "projected_score_70": 59,
+  "projected_pct_70": 84.29,
+  "total_python_calls": 32,
+  "truncated_passes": 10
+}

@@ -94,6 +94,7 @@ from serve.response_config import ENV_KEYS as RESPONSE_ENV_KEYS, limits_from_env
 from serve.response_jobs import BackgroundJobs, JobError  # noqa: E402
 from serve.response_store import StoreBusy  # noqa: E402
 from serve.update import RESTART_EXIT, Updater  # noqa: E402
+from serve import deep_loop  # noqa: E402  Best-of-N + Verifier test-time loop (<model>-deep)
 from serve import glm_dsa_product, glm_dsa_tune  # noqa: E402  (GLM-5.3, glm-dsa: the pack test, its release gate, its knobs)
 from serve.glm_dsa_template import reads_images  # noqa: E402
 import maya_names  # noqa: E402  (tools/) the settings' names users see (MAYA_*) and the older ones the code reads
@@ -2601,6 +2602,7 @@ class Service:
         # the loop guard (serve/loop_guard.py; MAYA_LOOP_GUARD=0 / "loop_guard": false: off) and what it did since
         # the server started: loops seen, and how each was broken (the Monitor's totals, /metrics, Prometheus)
         self.loop_guard = True
+        self.deep_alias = False                          # ("deep_alias": true / MAYA_DEEP_ALIAS=1): advertise <model>-deep
         self.loop_guard_counts = {"detected": 0, "penalised": 0, "thinking_closed": 0, "stopped": 0, "tool_repeats": 0,
                                   "tool_blocked": 0, "collapsed": 0, "kept_going": 0}
         self.last_timings = None                         # the last finished request's, llama.cpp's names (/v1/status)
@@ -5236,13 +5238,14 @@ def json_from_text(text: str) -> str:
     return text
 
 
-def openai_chunks(svc: Service, req: dict, ids, thinking, tools, max_new, cancel, run=None):
-    """`run`: the events to send instead of Service.run's (run_with_mcp); its ("mcp", {...}) items become chunks with
-    an empty delta and a `strata_mcp` field, which only the web app reads."""
+def openai_chunks(svc: Service, req: dict, ids, thinking, tools, max_new, cancel, run=None, model_override: str | None = None):
+    """`run`: the events to send instead of Service.run's (run_with_mcp / deep_loop); its ("mcp", {...}) items become
+    chunks with an empty delta and a `strata_mcp` field, which only the web app reads."""
     cid, created = "chatcmpl-" + uuid.uuid4().hex[:24], int(time.time())
+    model_id = model_override or svc.model
 
     def chunk(delta, finish=None):
-        return {"id": cid, "object": "chat.completion.chunk", "created": created, "model": svc.model,
+        return {"id": cid, "object": "chat.completion.chunk", "created": created, "model": model_id,
                 "choices": [{"index": 0, "delta": delta, "finish_reason": finish}]}
 
     yield chunk({"role": "assistant", "content": ""})
@@ -5553,10 +5556,11 @@ def openai_collect(chunks, logprobs: bool = False) -> dict:
 
 
 # ------------------------------------------------------------------------------------------------ Anthropic
-def anthropic_events(svc: Service, req: dict, ids, thinking, tools, max_new, cancel):
+def anthropic_events(svc: Service, req: dict, ids, thinking, tools, max_new, cancel, run=None, model_override: str | None = None):
     mid = "msg_" + uuid.uuid4().hex[:24]
+    model_id = model_override or svc.model
     yield "message_start", {"type": "message_start", "message": {
-        "id": mid, "type": "message", "role": "assistant", "model": svc.model, "content": [],
+        "id": mid, "type": "message", "role": "assistant", "model": model_id, "content": [],
         "stop_reason": None, "stop_sequence": None, "usage": {"input_tokens": len(ids), "output_tokens": 0}}}
     index, open_kind, used_tool = -1, None, False
 
@@ -5564,7 +5568,7 @@ def anthropic_events(svc: Service, req: dict, ids, thinking, tools, max_new, can
         return ("content_block_stop", {"type": "content_block_stop", "index": index})
 
     streamed = set()
-    for kind, x in svc.run(ids, thinking, tools, max_new, req, cancel):
+    for kind, x in run if run is not None else svc.run(ids, thinking, tools, max_new, req, cancel):
         if kind == "ping":
             yield None
             continue
@@ -6435,7 +6439,12 @@ def make_handler(svc: Service):
                                               ["text", "image", "video"] if isinstance(svc.vision, Vision) else
                                               ["text", "image"],
                                               "output_modalities": ["text"]}}
-                    self._json(200, {"object": "list", "data": [model] if loaded or svc.unloaded else []})
+                    data = []
+                    if loaded or svc.unloaded:
+                        data.append(model)
+                        if getattr(svc, "deep_alias", False):
+                            data.append({**model, "id": deep_loop.deep_model_name(svc.model)})
+                    self._json(200, {"object": "list", "data": data})
             elif path == "/props":
                 if self._authorized():
                     self._props()
@@ -6624,7 +6633,8 @@ def make_handler(svc: Service):
 
         def _props(self):
             model = parse_qs(urlsplit(self.path).query).get("model", [svc.model])[0]
-            if model != svc.model:
+            allowed = {svc.model} | ({deep_loop.deep_model_name(svc.model)} if getattr(svc, "deep_alias", False) else set())
+            if model not in allowed:
                 self._json(404, {"error": {"message": "model not found"}})
                 return
             if hasattr(svc.engine, "alive") and not svc.engine.alive() and not svc.unloaded:
@@ -6920,9 +6930,12 @@ def make_handler(svc: Service):
             cancel = threading.Event()
             if not (req.get("stream") and req.get("strata_resume") is True):   # (the web app's runs on, by design)
                 watch_client(self, cancel)
-            run = run_with_mcp(svc, svc.mcp, messages, tools, kw, ids, thinking, max_new, max_req, req, cancel,
-                               {t["name"] for t in extra}) if use_mcp else None
-            chunks = openai_chunks(svc, req, ids, thinking, tools, max_new, cancel, run=run)
+            use_deep = not use_mcp and deep_loop.is_deep_request(req, svc.model)
+            run = (run_with_mcp(svc, svc.mcp, messages, tools, kw, ids, thinking, max_new, max_req, req, cancel,
+                                {t["name"] for t in extra}) if use_mcp else
+                   deep_loop.run_deep(svc, messages, tools, kw, ids, thinking, max_new, req, cancel) if use_deep else None)
+            model_out = deep_loop.deep_model_name(svc.model) if use_deep else None
+            chunks = openai_chunks(svc, req, ids, thinking, tools, max_new, cancel, run=run, model_override=model_out)
             if not req.get("stream"):
                 return self._json(200, openai_collect(with_partial(chunks, openai_texts),
                                                       logprobs=logprobs_asked(req) is not None))
@@ -7017,7 +7030,10 @@ def make_handler(svc: Service):
             _debug_req("anthropic", req, messages, tools, max_new, thinking, len(ids))
             cancel = threading.Event()
             watch_client(self, cancel)
-            events = anthropic_events(svc, req, ids, thinking, tools, max_new, cancel)
+            use_deep = deep_loop.is_deep_request(req, svc.model)
+            run = deep_loop.run_deep(svc, messages, tools, kw, ids, thinking, max_new, req, cancel) if use_deep else None
+            model_out = deep_loop.deep_model_name(svc.model) if use_deep else None
+            events = anthropic_events(svc, req, ids, thinking, tools, max_new, cancel, run=run, model_override=model_out)
             if not req.get("stream"):
                 return self._json(200, anthropic_collect(with_partial(events, anthropic_texts)))
             self._sse()
@@ -7705,6 +7721,9 @@ def main() -> int:
     svc.loop_guard = loop_guard_setting(cfg)            # (MAYA_LOOP_GUARD=0 or "loop_guard": false: off)
     if not svc.loop_guard:
         print("[maya] loop guard: off (a request's \"loop_guard\": true turns it on for that request)", flush=True)
+    svc.deep_alias = deep_loop.deep_alias_setting(cfg)  # ("deep_alias": true / MAYA_DEEP_ALIAS=1)
+    if svc.deep_alias:
+        print(f"[maya] deep-loop alias enabled: {deep_loop.deep_model_name(svc.model)} (DeepConf + Best-of-3 + Verifier)", flush=True)
     svc.api_key = a.api_key or cfg.get("api_key", "")
     try:
         svc.cors_origins = parse_cors_origins(cfg.get("cors_origins"))

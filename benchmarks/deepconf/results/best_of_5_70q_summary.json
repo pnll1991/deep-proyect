@@ -1,0 +1,30 @@
+{
+  "n": 70,
+  "elapsed_total_s": 3120.0,
+  "baseline_temp0": 0.7428571428571429,
+  "mean_single_temp1_5passes": 0.7628571428571429,
+  "per_pass_temp1": [
+    0.8,
+    0.8,
+    0.7428571428571429,
+    0.7285714285714285,
+    0.7428571428571429
+  ],
+  "best_of_3_majority": 0.7857142857142857,
+  "best_of_3_verifier": 0.8142857142857143,
+  "best_of_5_majority": 0.7857142857142857,
+  "best_of_5_strong4_else_verifier": 0.8,
+  "best_of_5_split_verifier": 0.8,
+  "oracle_pass_at_5": 0.8571428571428571,
+  "counts": {
+    "baseline_temp0": 52,
+    "best_of_3_majority": 55,
+    "best_of_3_verifier": 57,
+    "best_of_5_majority": 55,
+    "best_of_5_strong4_else_verifier": 56,
+    "best_of_5_split_verifier": 56,
+    "oracle_pass_at_5": 60,
+    "unanimous_5_of_5": 51,
+    "verifier5_calls": 19
+  }
+}

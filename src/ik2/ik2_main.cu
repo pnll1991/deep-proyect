@@ -25,6 +25,7 @@
 #include "ik2_cpu_deep.hpp"
 #include "ik2_draft.hpp"
 #include "ik2_kernels.cuh"
+#include "../ds4/ds4_logprobs.hpp"
 #include "strata/artifact/gguf_reader.hpp"
 
 #include <cublas_v2.h>
@@ -3655,12 +3656,100 @@ struct SpecCtl {
     }
 };
 
+// Exact full-vocab log-probabilities + top-k over row-strided FP32 logits [T][ld] (valid columns 0..V-1).
+// Reuses strata::ds4::{LogprobRow, LpStride, lse_merge, lp_before} so the math and wire format match ds4 / OpenAI.
+constexpr int kIk2LpThreads = 256;
+
+__global__ void __launch_bounds__(kIk2LpThreads)
+ik2_logprob_rows_kernel(const float* __restrict__ logits, int ld, int V,
+                        const int* __restrict__ ids, int k,
+                        strata::ds4::LogprobRow* __restrict__ out) {
+    __shared__ float sm[32], ss[32];
+    __shared__ int si[32];
+    __shared__ float lse_sh, wv_sh;
+    __shared__ int wi_sh;
+    const int t = blockIdx.x, tid = threadIdx.x, nt = blockDim.x, lane = tid & 31, w = tid >> 5, nw = nt >> 5;
+    const float* l = logits + (size_t) t * ld;
+    strata::ds4::LpStride st;
+    for (int v = tid; v < V; v += nt) st.push(l[v], v, k);
+    float m = st.m, s = st.s;
+    for (int o = 16; o > 0; o >>= 1)
+        strata::ds4::lse_merge(m, s, __shfl_xor_sync(0xffffffffu, m, o), __shfl_xor_sync(0xffffffffu, s, o));
+    if (lane == 0) sm[w] = m, ss[w] = s;
+    __syncthreads();
+    if (tid == 0) {
+        for (int i = 1; i < nw; ++i) strata::ds4::lse_merge(m, s, sm[i], ss[i]);
+        lse_sh = m == -INFINITY ? -INFINITY : m + logf(s);
+    }
+    __syncthreads();
+    const float lse = lse_sh;
+    strata::ds4::LogprobRow& o = out[t];
+    if (tid == 0) {
+        const int id = ids[t];
+        o.id = id;
+        o.lp = id >= 0 && id < V ? l[id] - lse : __int_as_float(0x7fc00000);
+    }
+    int n = 0, hp = 0;
+    for (; n < k; ++n) {
+        float bv = hp < st.tn ? st.tv[hp] : -INFINITY;
+        int bi = hp < st.tn ? st.ti[hp] : 0x7fffffff;
+        for (int q = 16; q > 0; q >>= 1) {
+            const float ov = __shfl_xor_sync(0xffffffffu, bv, q);
+            const int oi = __shfl_xor_sync(0xffffffffu, bi, q);
+            if (strata::ds4::lp_before(ov, oi, bv, bi)) bv = ov, bi = oi;
+        }
+        if (lane == 0) sm[w] = bv, si[w] = bi;
+        __syncthreads();
+        if (tid == 0) {
+            for (int i = 1; i < nw; ++i)
+                if (strata::ds4::lp_before(sm[i], si[i], bv, bi)) bv = sm[i], bi = si[i];
+            wv_sh = bv, wi_sh = bi;
+        }
+        __syncthreads();
+        bv = wv_sh, bi = wi_sh;
+        if (bi == 0x7fffffff) break;
+        if (tid == 0) o.top[n] = bi, o.top_lp[n] = bv - lse;
+        if (hp < st.tn && st.ti[hp] == bi) ++hp;
+    }
+    if (tid == 0) o.n = n;
+}
+
+static void ik2_compute_logprobs_gpu(const float* logits_d, int ld, int V, int T,
+                                     const int* ids_h, int k,
+                                     strata::ds4::LogprobRow* out_h, cudaStream_t stream) {
+    if (T <= 0) return;
+    k = std::clamp(k, 0, strata::ds4::kTopLogprobs);
+    int dev = 0;
+    CU(cudaGetDevice(&dev));
+    struct LpScratch {
+        int cap = 0;
+        int* ids_d = nullptr;
+        strata::ds4::LogprobRow* out_d = nullptr;
+    };
+    static LpScratch sc[8];
+    LpScratch& buf = sc[dev & 7];
+    if (buf.cap < T) {
+        if (buf.ids_d) CU(cudaFree(buf.ids_d));
+        if (buf.out_d) CU(cudaFree(buf.out_d));
+        const int ncap = std::max(T, kBlockMax);
+        buf.ids_d = dalloc<int>((size_t) ncap);
+        buf.out_d = dalloc<strata::ds4::LogprobRow>((size_t) ncap);
+        buf.cap = ncap;
+    }
+    CU(cudaMemcpyAsync(buf.ids_d, ids_h, (size_t) T * sizeof(int), cudaMemcpyHostToDevice, stream));
+    ik2_logprob_rows_kernel<<<T, kIk2LpThreads, 0, stream>>>(logits_d, ld, V, buf.ids_d, k, buf.out_d);
+    CU(cudaGetLastError());
+    CU(cudaMemcpyAsync(out_h, buf.out_d, (size_t) T * sizeof(strata::ds4::LogprobRow), cudaMemcpyDeviceToHost, stream));
+    CU(cudaStreamSynchronize(stream));
+}
+
 // One speculative step: the anchor (the last chosen token, not run yet) at position P, B - 1 drafts after it, the B
 // verified as one window.  next: the tokens chosen after the anchor - the accepted drafts and the target's own next
 // token (the last: not run yet, the next step's anchor), cut after a stop token.  The anchor and next but its last
 // are then in the cache, the convs' histories taken back to them and the drafter's context written for them.
 void spec_step(Model& M, ik2::draft::Drafter* drafter, int anchor, int P, int B, const SampleCfg& sc,
-               const std::vector<int>& stops, std::vector<int>& next, int slot = 0) {
+               const std::vector<int>& stops, std::vector<int>& next, int slot = 0,
+               int lp_k = -1, std::vector<strata::ds4::LogprobRow>* lp_out = nullptr) {
     const Config& c = M.c;
     static float *raw = nullptr, *anchor_h = nullptr;
     if (!raw) raw = dalloc<float>(c.C), anchor_h = dalloc<float>(c.C);
@@ -3714,6 +3803,11 @@ void spec_step(Model& M, ik2::draft::Drafter* drafter, int anchor, int P, int B,
             break;
         }
     const int m = (int) next.size();   // (the anchor and next[0 .. m - 2] are kept: m positions)
+    if (lp_k >= 0 && lp_out) {
+        if (sc.temp <= 0) k::softcap(dev_work(0).logits, (size_t) m * c.n_rows, c.logit_cap, g_s);
+        lp_out->resize((size_t) m);
+        ik2_compute_logprobs_gpu(dev_work(0).logits, c.n_rows, c.n_vocab, m, next.data(), lp_k, lp_out->data(), g_s);
+    }
     if (m < B) block_rollback(m, slot);
     ik2::draft::write_context(drafter, g_taps, g_taps_ld, 0, m, P);
     ik2::draft::set_f_rnn(drafter, g_taps, g_taps_ld, m - 1);
@@ -7310,7 +7404,8 @@ int main(int argc, char** argv) {
             eos_ids.push_back(199999);   // (Inkling 2's <|endoftext|>)
         }
         if (serve_maya) {
-            std::printf("INFO engine=ik2 engine_kind=ik2 model=Inkling-2 kv=%s ctx=%d gpus=%d resident=%d\n", g_kv_fp8 ? "fp8" : "f16", ctx, n_gpu, g_fast ? 1 : 0);
+            std::printf("INFO engine=ik2 engine_kind=ik2 model=Inkling-2 kv=%s ctx=%d gpus=%d resident=%d logprobs=%d\n",
+                        g_kv_fp8 ? "fp8" : "f16", ctx, n_gpu, g_fast ? 1 : 0, strata::ds4::kTopLogprobs);
             std::printf("READY %d stop\n", ctx);
         } else {
             std::printf("@READY ctx %d\n", ctx);
@@ -7363,7 +7458,7 @@ int main(int argc, char** argv) {
         while (next_line(line)) {
             std::istringstream in(line);
             std::string cmd, stops_s, ids_s, emb_path;
-            int max_new = 0, top_k = 0, pen_last_n = 64;
+            int max_new = 0, top_k = 0, pen_last_n = 64, req_lp_k = -1;
             double temp = 0, top_p = 1, min_p = 0;
             double pen_rep = 1.0, pen_freq = 0.0, pen_pres = 0.0;
             long long seed = -1;
@@ -7407,6 +7502,7 @@ int main(int argc, char** argv) {
                     else if (k == "penalty_present") pen_pres = std::atof(v.c_str());
                     else if (k == "penalty_last_n") pen_last_n = std::atoi(v.c_str());
                     else if (k == "seed") seed = std::atoll(v.c_str());
+                    else if (k == "logprobs") req_lp_k = std::clamp(std::atoi(v.c_str()), 0, strata::ds4::kTopLogprobs);
                 }
                 stops = eos_ids;
             } else {
@@ -7615,6 +7711,21 @@ int main(int argc, char** argv) {
             // IK2_CAND=0: sampling takes the whole vocabulary's logits from the device every token
             const bool use_cand = !has_pen && !(getenv("IK2_CAND") && !std::atoi(getenv("IK2_CAND")));
             bool cand = false;   // the last token's logits came as candidates (g_cand), not in `last`
+            auto compute_host_lp = [&](const float* row, int t_id) -> strata::ds4::LogprobRow {
+                strata::ds4::LogprobRow r;
+                const int32_t* hp = nullptr;
+                int hn = 0;
+                if (has_pen && !hist.empty()) {
+                    const size_t win = pen_last_n < 0 ? hist.size() : std::min<size_t>(hist.size(), (size_t) pen_last_n);
+                    hp = reinterpret_cast<const int32_t*>(hist.data() + (hist.size() - win));
+                    hn = (int) win;
+                }
+                strata::ds4::logprob_row_host(row, c.n_vocab, hp, hn, (float) pen_rep, (float) pen_freq,
+                                              (float) pen_pres, t_id, req_lp_k, r);
+                return r;
+            };
+            strata::ds4::LogprobRow pending_lp;
+            bool has_pending_lp = false;
             const char* reason = "length";
             int n_out = 0;
             int greedy_tok = temp <= 0 && !last.empty() ? pick(last.data()) : -1;
@@ -7639,13 +7750,26 @@ int main(int argc, char** argv) {
                 pending_sample = -1;
                 ++n_out;
                 std::printf(serve_maya ? "T %d\n" : "@TOK %d\n", tok);
+                if (serve_maya && req_lp_k >= 0) {
+                    strata::ds4::LogprobRow lp_row;
+                    if (has_pending_lp) {
+                        lp_row = pending_lp;
+                        has_pending_lp = false;
+                    } else if (cand) {
+                        Work& Wlp = dev_work(g_fast ? 0 : g_cur);
+                        ik2_compute_logprobs_gpu(Wlp.logits, c.n_rows, c.n_vocab, 1, &tok, req_lp_k, &lp_row, g_s);
+                    } else if (!last.empty()) {
+                        lp_row = compute_host_lp(last.data(), tok);
+                    }
+                    std::printf("%s\n", strata::ds4::lp_line(-1, lp_row).c_str());
+                }
                 std::fflush(stdout);
                 if (std::find(stops.begin(), stops.end(), tok) != stops.end()) {
                     reason = "stop";
                     break;
                 }
                 if (i + 1 == max_new) break;
-                if (suffix_window && !has_pen && i >= suffix_at) {
+                if (suffix_window && !has_pen && req_lp_k < 0 && i >= suffix_at) {
                     std::vector<int> next;
                     const int n =
                         verify_suffix(M, hist, tok, max_new - i - 1, stops, next, t_exp, suffix_stats, suffix_sample);
@@ -7678,12 +7802,16 @@ int main(int argc, char** argv) {
                 const int B = (step_spec && !has_pen) ? sctl.choose(std::min(max_new - i - 1, ctx - cur_P), cur_P) : 1;
                 if (B >= 2) {
                     std::vector<int> next;
+                    std::vector<strata::ds4::LogprobRow> spec_lps;
                     const double ts = now();
-                    spec_step(M, drafter, tok, cur_P, B, req_sc, stops, next);
+                    spec_step(M, drafter, tok, cur_P, B, req_sc, stops, next, 0,
+                              serve_maya ? req_lp_k : -1, (serve_maya && req_lp_k >= 0) ? &spec_lps : nullptr);
                     sctl.took_spec(B, (int) next.size() - 1, now() - ts, cur_P);
                     hist.push_back(tok);
                     for (size_t j = 0; j + 1 < next.size(); ++j) {
                         std::printf(serve_maya ? "T %d\n" : "@TOK %d\n", next[j]);
+                        if (serve_maya && req_lp_k >= 0 && j < spec_lps.size())
+                            std::printf("%s\n", strata::ds4::lp_line(-1, spec_lps[j]).c_str());
                         hist.push_back(next[j]);
                     }
                     draft_max_pos = std::max(draft_max_pos, (int) hist.size());
@@ -7692,6 +7820,10 @@ int main(int argc, char** argv) {
                     i += (int) next.size() - 1;
                     if (temp <= 0) greedy_tok = next.back();
                     else pending_sample = next.back();
+                    if (serve_maya && req_lp_k >= 0 && !spec_lps.empty()) {
+                        pending_lp = spec_lps.back();
+                        has_pending_lp = true;
+                    }
                     last.clear();
                     cand = false;
                     if (g_cancel) {
@@ -7706,6 +7838,13 @@ int main(int argc, char** argv) {
                     std::vector<int> ag;
                     forward(M, &tok, 1, cur_P, false, OutMode::kArgmax, std::string(), lo, &ag, t_exp);
                     greedy_tok = ag[0];
+                    if (serve_maya && req_lp_k >= 0) {
+                        Work& Wlp = dev_work(g_fast ? 0 : g_cur);
+                        k::softcap(Wlp.logits, (size_t) c.n_rows, c.logit_cap, g_s);
+                        ik2_compute_logprobs_gpu(Wlp.logits, c.n_rows, c.n_vocab, 1, &greedy_tok, req_lp_k,
+                                                 &pending_lp, g_s);
+                        has_pending_lp = true;
+                    }
                     last.clear();
                 } else {
                     std::vector<float> lo;

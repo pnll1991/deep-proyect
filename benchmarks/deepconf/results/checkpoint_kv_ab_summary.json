@@ -1,0 +1,50 @@
+{
+  "baseline_uncensored_kv_fp8": {
+    "correct": 52,
+    "total": 70,
+    "pct": 74.29,
+    "empty": 7
+  },
+  "runs": [
+    {
+      "name": "official_nvfp4_kv_fp8",
+      "label": "Oficial NVFP4 + KV FP8 (131K)",
+      "correct": 52,
+      "total": 70,
+      "pct": 74.29,
+      "empty": 4,
+      "avg_tps": 148.1,
+      "gained_vs_uncensored": [
+        "math:8",
+        "other:8",
+        "philosophy:8",
+        "philosophy:12"
+      ],
+      "lost_vs_uncensored": [
+        "health:16",
+        "physics:0",
+        "psychology:0",
+        "psychology:16"
+      ]
+    },
+    {
+      "name": "official_nvfp4_kv_f16",
+      "label": "Oficial NVFP4 + KV FP16 (32K)",
+      "correct": 52,
+      "total": 70,
+      "pct": 74.29,
+      "empty": 4,
+      "avg_tps": 145.2,
+      "gained_vs_uncensored": [
+        "math:8",
+        "other:8",
+        "philosophy:12"
+      ],
+      "lost_vs_uncensored": [
+        "health:8",
+        "history:0",
+        "philosophy:16"
+      ]
+    }
+  ]
+}

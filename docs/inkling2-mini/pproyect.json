@@ -2,7 +2,7 @@
   "exe": "build/maya-ik2",
   "args": [
     "--model",
-    "models/Maya-L/Inkling-2-Mini-Maya-L-NVFP4.gguf",
+    "models/Maya-L/Inkling-2-Mini-Uncensored-Maya-L-NVFP4.gguf",
     "--max-context",
     "131072",
     "--chunk",
@@ -23,5 +23,13 @@
     "IK2_FA_FAST": "1"
   },
   "tokenizer": "ik2/tokenizer",
-  "model_name": "inkling-2-mini"
+  "model_name": "inkling-2-mini",
+  "deep_alias": true,
+  "vision": {
+    "exe": "build-vision/bin/maya-vision",
+    "mmproj": "models/mmproj-BF16.gguf",
+    "model": "models/Maya-L/Inkling-2-Mini-Uncensored-Maya-L-NVFP4.gguf",
+    "gpu": false,
+    "resident": true
+  }
 }

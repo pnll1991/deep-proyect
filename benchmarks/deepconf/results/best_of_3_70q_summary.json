@@ -1,0 +1,134 @@
+{
+  "n": 70,
+  "elapsed_total_s": 1739.4,
+  "baseline_temp0": 0.7428571428571429,
+  "single_temp1": 0.8,
+  "best_of_3_majority": 0.7857142857142857,
+  "best_of_3_tie_verifier": 0.7857142857142857,
+  "best_of_3_split_verifier": 0.8142857142857143,
+  "counts": {
+    "baseline_temp0": 52,
+    "single_temp1": 56,
+    "best_of_3_majority": 55,
+    "best_of_3_tie_verifier": 55,
+    "best_of_3_split_verifier": 57,
+    "baseline_empty": 7,
+    "pass1_empty": 3,
+    "unanimous_3_of_3": 58,
+    "verifier_calls": 12
+  },
+  "by_subject": {
+    "biology": {
+      "n": 5,
+      "base": 4,
+      "p1": 4,
+      "maj3": 5,
+      "tie_v": 5,
+      "split_v": 5
+    },
+    "business": {
+      "n": 5,
+      "base": 4,
+      "p1": 4,
+      "maj3": 4,
+      "tie_v": 4,
+      "split_v": 4
+    },
+    "chemistry": {
+      "n": 5,
+      "base": 3,
+      "p1": 3,
+      "maj3": 3,
+      "tie_v": 3,
+      "split_v": 3
+    },
+    "computer_science": {
+      "n": 5,
+      "base": 5,
+      "p1": 5,
+      "maj3": 5,
+      "tie_v": 5,
+      "split_v": 5
+    },
+    "economics": {
+      "n": 5,
+      "base": 3,
+      "p1": 4,
+      "maj3": 4,
+      "tie_v": 4,
+      "split_v": 4
+    },
+    "engineering": {
+      "n": 5,
+      "base": 3,
+      "p1": 4,
+      "maj3": 4,
+      "tie_v": 4,
+      "split_v": 4
+    },
+    "health": {
+      "n": 5,
+      "base": 5,
+      "p1": 4,
+      "maj3": 4,
+      "tie_v": 4,
+      "split_v": 4
+    },
+    "history": {
+      "n": 5,
+      "base": 4,
+      "p1": 4,
+      "maj3": 4,
+      "tie_v": 4,
+      "split_v": 4
+    },
+    "law": {
+      "n": 5,
+      "base": 2,
+      "p1": 2,
+      "maj3": 1,
+      "tie_v": 1,
+      "split_v": 2
+    },
+    "math": {
+      "n": 5,
+      "base": 3,
+      "p1": 4,
+      "maj3": 4,
+      "tie_v": 4,
+      "split_v": 4
+    },
+    "other": {
+      "n": 5,
+      "base": 3,
+      "p1": 4,
+      "maj3": 4,
+      "tie_v": 4,
+      "split_v": 4
+    },
+    "philosophy": {
+      "n": 5,
+      "base": 3,
+      "p1": 4,
+      "maj3": 3,
+      "tie_v": 3,
+      "split_v": 4
+    },
+    "physics": {
+      "n": 5,
+      "base": 5,
+      "p1": 5,
+      "maj3": 5,
+      "tie_v": 5,
+      "split_v": 5
+    },
+    "psychology": {
+      "n": 5,
+      "base": 5,
+      "p1": 5,
+      "maj3": 5,
+      "tie_v": 5,
+      "split_v": 5
+    }
+  }
+}
