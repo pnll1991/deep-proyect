@@ -51,7 +51,7 @@ DEFAULT_VERIFIER_TEMP = 0.3
 DEFAULT_MAX_SNIPPET_CHARS = 2400
 DEFAULT_MAX_REASONING_CHARS = 800
 DEFAULT_THINK_BUDGET_RATIO = 0.75
-DEFAULT_THINK_BUDGET_CAP = 6144
+DEFAULT_THINK_BUDGET_CAP = 3072
 DEFAULT_PARALLEL_MAX_PROMPT = 8192
 DEFAULT_MAX_PYTHON_ROUNDS = 2
 HEARTBEAT_S = 2.0
@@ -182,6 +182,7 @@ def deep_options(req: dict) -> dict[str, Any]:
     max_snippet = max(400, min(8000, int(raw.get("max_snippet_chars", DEFAULT_MAX_SNIPPET_CHARS))))
     max_reasoning = max(0, min(4000, int(raw.get("max_reasoning_chars", DEFAULT_MAX_REASONING_CHARS))))
     think_budget_ratio = max(0.0, min(0.95, float(raw.get("think_budget_ratio", DEFAULT_THINK_BUDGET_RATIO))))
+    think_budget_cap = max(256, int(raw.get("think_budget_cap", DEFAULT_THINK_BUDGET_CAP)))
     confidence = bool(raw.get("confidence", True))
     top_k = max(1, min(20, int(raw.get("top_logprobs", DEEPCONF_TOP_K))))
     window = max(8, min(1024, int(raw.get("window", DEEPCONF_WINDOW))))
@@ -200,6 +201,7 @@ def deep_options(req: dict) -> dict[str, Any]:
         "max_snippet_chars": max_snippet,
         "max_reasoning_chars": max_reasoning,
         "think_budget_ratio": think_budget_ratio,
+        "think_budget_cap": think_budget_cap,
         "confidence": confidence,
         "top_logprobs": top_k,
         "window": window,
@@ -756,7 +758,7 @@ def run_deep(svc, messages, tools, kw, ids, thinking, max_new, sampling, cancel)
         single_sampling = dict(sampling or {})
         if thinking and max_new and int(max_new) >= 512 and opts["think_budget_ratio"] > 0.0:
             single_sampling["_req_think_budget"] = max(
-                256, min(DEFAULT_THINK_BUDGET_CAP, int(int(max_new) * opts["think_budget_ratio"]))
+                256, min(opts["think_budget_cap"], int(int(max_new) * opts["think_budget_ratio"]))
             )
         print(f"[maya] deep_loop: compaction/summary detected ({len(ids)} prompt tok) -> 1-pass fast stream",
               file=sys.stderr, flush=True)
@@ -785,7 +787,7 @@ def run_deep(svc, messages, tools, kw, ids, thinking, max_new, sampling, cancel)
     base_sampling["top_p"] = opts["top_p"]
     if thinking and max_new and int(max_new) >= 512 and opts["think_budget_ratio"] > 0.0:
         base_sampling["_req_think_budget"] = max(
-            256, min(DEFAULT_THINK_BUDGET_CAP, int(int(max_new) * opts["think_budget_ratio"]))
+            256, min(opts["think_budget_cap"], int(int(max_new) * opts["think_budget_ratio"]))
         )
     if deepconf_on:
         base_sampling["logprobs"] = True
@@ -1044,7 +1046,7 @@ def run_deep(svc, messages, tools, kw, ids, thinking, max_new, sampling, cancel)
         verify_sampling["top_p"] = opts["top_p"]
         if thinking and max_new and int(max_new) >= 512 and opts["think_budget_ratio"] > 0.0:
             verify_sampling["_req_think_budget"] = max(
-                256, min(DEFAULT_THINK_BUDGET_CAP, int(int(max_new) * opts["think_budget_ratio"]))
+                256, min(opts["think_budget_cap"], int(int(max_new) * opts["think_budget_ratio"]))
             )
         if client_lp_k is not None:
             verify_sampling["logprobs"] = True

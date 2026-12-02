@@ -308,8 +308,8 @@ class DeepLoopTests(unittest.TestCase):
         ])
         list(deep_loop.run_deep(svc, [{"role": "user", "content": "Q"}], None, {}, [1, 2], True, 8192,
                                 {"model": "inkling-2-mini-deep"}, threading.Event()))
-        self.assertEqual(svc.calls[0]["sampling"].get("_req_think_budget"), 6144)
-        self.assertEqual(svc.calls[3]["sampling"].get("_req_think_budget"), 6144)
+        self.assertEqual(svc.calls[0]["sampling"].get("_req_think_budget"), 3072)
+        self.assertEqual(svc.calls[3]["sampling"].get("_req_think_budget"), 3072)
 
     def test_parallel_multi_slot_runs_all_three_and_aggregates(self):
         svc = FakeService([
@@ -357,7 +357,7 @@ class DeepLoopTests(unittest.TestCase):
         out = list(deep_loop.run_deep(svc, msgs, None, {}, [1, 2, 3], True, 16384,
                                       {"model": "inkling-2-mini-deep"}, threading.Event()))
         self.assertEqual(len(svc.calls), 1)
-        self.assertEqual(svc.calls[0]["sampling"].get("_req_think_budget"), 6144)
+        self.assertEqual(svc.calls[0]["sampling"].get("_req_think_budget"), 3072)
         contents = "".join(x.text for k, x in out if k == "event" and x.kind == "content")
         self.assertIn("Summary of the conversation", contents)
 
