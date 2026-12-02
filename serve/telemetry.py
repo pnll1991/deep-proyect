@@ -69,6 +69,7 @@ class _Reader:
         self._said: set = set()
         self.quiet = quiet            # (--report's own reader: its lines kept in self.notes, not printed)
         self.notes: list = []
+        _SHUTDOWN.clear()
 
     def _say(self, msg):
         if self.quiet:
@@ -283,7 +284,12 @@ def shutdown() -> None:
 
 def reset_shutdown() -> None:
     """Clear the module shutdown flag (useful for tests or in-process restarts)."""
+    global _READER
+    was_set = _SHUTDOWN.is_set()
     _SHUTDOWN.clear()
+    if was_set:
+        with _READER_LOCK:
+            _READER = None
 
 
 def _reader() -> _Reader:
@@ -1200,6 +1206,7 @@ class Telemetry:
         returns it to once a second at once."""
         self.extra = extra
         self.busy = busy
+        reset_shutdown()
         self.watched_at = time.monotonic() if start_watched else 0.0
         self._wake = threading.Event()
         self._stopped = threading.Event()

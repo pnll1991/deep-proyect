@@ -1,6 +1,7 @@
 // NVFP4 and Q8_0 host GEMV for deep-context decode on AVX2 systems.
 // Eight row tiles share each broadcast input. Within a row the multiply,
 // FMA, sub-block accumulation and warp reduction follow the sm_86 kernels.
+#if !defined(_MSC_VER)
 #include "ik2_cpu_deep.hpp"
 #include <immintrin.h>
 #include <cmath>
@@ -198,3 +199,4 @@ void down_rows(void* payload) {
 }
 
 } // namespace ik2::cpu
+#endif // !defined(_MSC_VER)
