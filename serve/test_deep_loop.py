@@ -357,9 +357,13 @@ class DeepLoopTests(unittest.TestCase):
         out = list(deep_loop.run_deep(svc, msgs, None, {}, [1, 2, 3], True, 16384,
                                       {"model": "inkling-2-mini-deep"}, threading.Event()))
         self.assertEqual(len(svc.calls), 1)
-        self.assertEqual(svc.calls[0]["sampling"].get("_req_think_budget"), 3072)
+        self.assertEqual(svc.calls[0]["sampling"].get("_req_think_budget"), 1024)
         contents = "".join(x.text for k, x in out if k == "event" and x.kind == "content")
         self.assertIn("Summary of the conversation", contents)
+
+        # Also detect when summarization instruction is at the HEAD of a huge user transcript.
+        huge_transcript = "Summarize the following conversation transcript:\n\n" + ("word " * 10000)
+        self.assertTrue(deep_loop.is_compaction_request([{"role": "user", "content": huge_transcript}]))
 
 
 if __name__ == "__main__":

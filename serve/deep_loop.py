@@ -68,10 +68,10 @@ DEEPCONF_MIN_WEIGHT = 0.05
 _MC_RE = re.compile(r"answer\s+is\s*[:*]*\s*\(?([A-J])\)?[\*\.]?", re.IGNORECASE)
 _BOXED_RE = re.compile(r"\\boxed\{([^{}]{1,120})\}")
 _COMPACTION_RE = re.compile(
-    r"(?:compaction|compact\s+the\s+conversation|summarize\s+(?:the\s+|this\s+)?conversation"
-    r"|conversation\s+summary|summary\s+for\s+(?:the\s+)?next\s+assistant"
-    r"|provide\s+a\s+detailed\s+summary\s+of\s+the\s+conversation"
-    r"|resumen\s+de\s+la\s+conversaci[oó]n|compactar\s+el\s+contexto)",
+    r"(?:compaction|compact\s+(?:the\s+|this\s+)?(?:context|conversation|history|thread)"
+    r"|summariz(?:e|ing|ation)|conversation\s+summary|structured\s+summary|detailed\s+summary"
+    r"|update\s+(?:the\s+|this\s+)?summary|previous\s+summary|summary\s+for\s+(?:the\s+)?next"
+    r"|context\s+window|handoff\s+summary|resumen\s+de\s+la\s+conversaci[oó]n|compactar\s+el\s+contexto)",
     re.IGNORECASE,
 )
 _TRIVIAL_CHAT_RE = re.compile(
@@ -84,18 +84,23 @@ def is_compaction_request(messages: list[dict] | None) -> bool:
     """True when the request is an internal thread compaction / conversation summarization turn."""
     if not messages:
         return False
-    # Inspect the last user message and any system prompt (tail 2000 chars) for compaction markers.
+    # Inspect BOTH head and tail of the last user message and system prompt (transcripts can be 100K+ chars).
     parts: list[str] = []
     for m in reversed(messages):
         if m.get("role") == "user":
             txt = _content_to_text(m.get("content"))
             if _TRIVIAL_CHAT_RE.match(txt):
                 return True
-            parts.append(txt[-2000:])
+            parts.append(txt[:2500])
+            if len(txt) > 2500:
+                parts.append(txt[-2500:])
             break
     for m in messages:
         if m.get("role") == "system":
-            parts.append(_content_to_text(m.get("content"))[:2000])
+            stxt = _content_to_text(m.get("content"))
+            parts.append(stxt[:2500])
+            if len(stxt) > 2500:
+                parts.append(stxt[-2500:])
             break
     return any(_COMPACTION_RE.search(p) for p in parts if p)
 
@@ -758,7 +763,7 @@ def run_deep(svc, messages, tools, kw, ids, thinking, max_new, sampling, cancel)
         single_sampling = dict(sampling or {})
         if thinking and max_new and int(max_new) >= 512 and opts["think_budget_ratio"] > 0.0:
             single_sampling["_req_think_budget"] = max(
-                256, min(opts["think_budget_cap"], int(int(max_new) * opts["think_budget_ratio"]))
+                256, min(1024, opts["think_budget_cap"], int(int(max_new) * opts["think_budget_ratio"]))
             )
         print(f"[maya] deep_loop: compaction/summary detected ({len(ids)} prompt tok) -> 1-pass fast stream",
               file=sys.stderr, flush=True)
