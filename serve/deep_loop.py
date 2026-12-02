@@ -51,6 +51,8 @@ DEFAULT_VERIFIER_TEMP = 0.3
 DEFAULT_MAX_SNIPPET_CHARS = 2400
 DEFAULT_MAX_REASONING_CHARS = 800
 DEFAULT_THINK_BUDGET_RATIO = 0.75
+DEFAULT_THINK_BUDGET_CAP = 6144
+DEFAULT_PARALLEL_MAX_PROMPT = 8192
 DEFAULT_MAX_PYTHON_ROUNDS = 2
 HEARTBEAT_S = 2.0
 
@@ -725,13 +727,20 @@ def run_deep(svc, messages, tools, kw, ids, thinking, max_new, sampling, cancel)
         and not tools
         and opts["max_python_rounds"] > 0
     )
-    use_parallel = bool(opts["parallel"] and engine_multi >= 2 and n >= 2)
+    use_parallel = bool(
+        opts["parallel"]
+        and engine_multi >= 2
+        and n >= 2
+        and len(ids) <= DEFAULT_PARALLEL_MAX_PROMPT
+    )
 
     base_sampling = dict(sampling or {})
     base_sampling["temperature"] = opts["temperature"]
     base_sampling["top_p"] = opts["top_p"]
     if thinking and max_new and int(max_new) >= 512 and opts["think_budget_ratio"] > 0.0:
-        base_sampling["_req_think_budget"] = max(256, int(int(max_new) * opts["think_budget_ratio"]))
+        base_sampling["_req_think_budget"] = max(
+            256, min(DEFAULT_THINK_BUDGET_CAP, int(int(max_new) * opts["think_budget_ratio"]))
+        )
     if deepconf_on:
         base_sampling["logprobs"] = True
         base_sampling["top_logprobs"] = internal_top_k
@@ -988,7 +997,9 @@ def run_deep(svc, messages, tools, kw, ids, thinking, max_new, sampling, cancel)
         verify_sampling["temperature"] = opts["verifier_temperature"]
         verify_sampling["top_p"] = opts["top_p"]
         if thinking and max_new and int(max_new) >= 512 and opts["think_budget_ratio"] > 0.0:
-            verify_sampling["_req_think_budget"] = max(256, int(int(max_new) * opts["think_budget_ratio"]))
+            verify_sampling["_req_think_budget"] = max(
+                256, min(DEFAULT_THINK_BUDGET_CAP, int(int(max_new) * opts["think_budget_ratio"]))
+            )
         if client_lp_k is not None:
             verify_sampling["logprobs"] = True
             verify_sampling["top_logprobs"] = client_lp_k
