@@ -74,6 +74,10 @@ _COMPACTION_RE = re.compile(
     r"|resumen\s+de\s+la\s+conversaci[oó]n|compactar\s+el\s+contexto)",
     re.IGNORECASE,
 )
+_TRIVIAL_CHAT_RE = re.compile(
+    r"^\s*(?:hola|hi|hello|hey|buenas|buen\s+d[ií]a|ok|okay|dale|listo|gracias|thanks|thx|joya|genial|perfecto|si|s[ií]|no)[\s!?.¡¿]*$",
+    re.IGNORECASE,
+)
 
 
 def is_compaction_request(messages: list[dict] | None) -> bool:
@@ -84,7 +88,10 @@ def is_compaction_request(messages: list[dict] | None) -> bool:
     parts: list[str] = []
     for m in reversed(messages):
         if m.get("role") == "user":
-            parts.append(_content_to_text(m.get("content"))[-2000:])
+            txt = _content_to_text(m.get("content"))
+            if _TRIVIAL_CHAT_RE.match(txt):
+                return True
+            parts.append(txt[-2000:])
             break
     for m in messages:
         if m.get("role") == "system":
@@ -1044,7 +1051,7 @@ def run_deep(svc, messages, tools, kw, ids, thinking, max_new, sampling, cancel)
             verify_sampling["top_logprobs"] = client_lp_k
 
         v_ids, v_thinking, v_max_new = svc.prepare(
-            verify_messages, None, verify_kw, max_new, guard=svc._loop_guard_on(verify_sampling)
+            verify_messages, tools, verify_kw, max_new, guard=svc._loop_guard_on(verify_sampling)
         )
         verify_sampling["_blocked"] = verify_kw.get("_blocked")
         verify_sampling["_think_resume"] = verify_kw.get("_think_resume")
