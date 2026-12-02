@@ -178,6 +178,7 @@ def _bwrap_prefix(bwrap: str) -> list[str]:
     cmd += [
         "--proc", "/proc",
         "--dev", "/dev",
+        "--size", "67108864",
         "--tmpfs", "/tmp",
         "--chdir", "/tmp",
     ]
