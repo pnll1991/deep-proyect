@@ -48,6 +48,8 @@ DEFAULT_TEMP = 1.0
 DEFAULT_TOP_P = 1.0
 DEFAULT_VERIFIER_TEMP = 0.3
 DEFAULT_MAX_SNIPPET_CHARS = 2400
+DEFAULT_MAX_REASONING_CHARS = 800
+DEFAULT_THINK_BUDGET_RATIO = 0.75
 HEARTBEAT_S = 2.0
 
 # DeepConf defaults (calibrated empirically on Inkling-2-Mini softcap=30, vocab=200K)
@@ -55,6 +57,7 @@ DEEPCONF_TOP_K = 5
 DEEPCONF_WINDOW = 128
 DEEPCONF_WARMUP = 512
 DEEPCONF_ABORT_RATIO = 0.78
+DEEPCONF_EARLY_EXIT_CONF = 4.0
 DEEPCONF_LP_FLOOR = -20.0
 DEEPCONF_MIN_WEIGHT = 0.05
 
@@ -136,11 +139,14 @@ def deep_options(req: dict) -> dict[str, Any]:
     v_temp = float(raw.get("verifier_temperature", DEFAULT_VERIFIER_TEMP))
     verifier = bool(raw.get("verifier", True))
     max_snippet = max(400, min(8000, int(raw.get("max_snippet_chars", DEFAULT_MAX_SNIPPET_CHARS))))
+    max_reasoning = max(0, min(4000, int(raw.get("max_reasoning_chars", DEFAULT_MAX_REASONING_CHARS))))
+    think_budget_ratio = max(0.0, min(0.95, float(raw.get("think_budget_ratio", DEFAULT_THINK_BUDGET_RATIO))))
     confidence = bool(raw.get("confidence", True))
     top_k = max(1, min(20, int(raw.get("top_logprobs", DEEPCONF_TOP_K))))
     window = max(8, min(1024, int(raw.get("window", DEEPCONF_WINDOW))))
     abort_warmup = max(window, min(4096, int(raw.get("abort_warmup", DEEPCONF_WARMUP))))
     abort_ratio = max(0.0, min(0.95, float(raw.get("abort_ratio", DEEPCONF_ABORT_RATIO))))
+    early_exit_conf = max(0.0, float(raw.get("early_exit_conf", DEEPCONF_EARLY_EXIT_CONF)))
     return {
         "n": n,
         "temperature": temp,
@@ -148,11 +154,14 @@ def deep_options(req: dict) -> dict[str, Any]:
         "verifier": verifier,
         "verifier_temperature": v_temp,
         "max_snippet_chars": max_snippet,
+        "max_reasoning_chars": max_reasoning,
+        "think_budget_ratio": think_budget_ratio,
         "confidence": confidence,
         "top_logprobs": top_k,
         "window": window,
         "abort_warmup": abort_warmup,
         "abort_ratio": abort_ratio,
+        "early_exit_conf": early_exit_conf,
     }
 
 
@@ -420,42 +429,17 @@ def _content_to_text(content: Any) -> str:
     return str(content or "")
 
 
-def build_verifier_messages(messages: list[dict], cands: list[Candidate], max_snippet: int) -> list[dict]:
-    """Build a compact, adversarial verifier/synthesizer prompt from original messages + surviving candidates."""
-    sys_parts = []
-    conv_turns = []
-    for m in messages:
-        role = m.get("role")
-        txt = _content_to_text(m.get("content"))
-        if role == "system":
-            if txt.strip():
-                sys_parts.append(txt.strip())
-        elif role in ("user", "assistant", "tool"):
-            conv_turns.append((role, txt))
+def build_verifier_messages(
+    messages: list[dict],
+    cands: list[Candidate],
+    max_snippet: int,
+    max_reasoning: int = DEFAULT_MAX_REASONING_CHARS,
+) -> list[dict]:
+    """Build a KV-prefix-preserving adversarial verifier prompt from original messages + surviving candidates.
 
-    verifier_instruction = (
-        "You are an expert verifier and synthesizer. You will be given a user request and multiple independent "
-        "candidate answers produced by the model. Carefully verify every fact, calculation, logical step, and "
-        "code detail from first principles. Do NOT blindly follow a majority vote if you spot an error.\n"
-        "Output ONLY the single best, strictly correct final answer, strictly preserving the language, tone, "
-        "and output format requested by the user (e.g., exact JSON, code, or multiple-choice ending like "
-        '"the answer is (X)"). Do NOT refer to the candidates or mention that you are verifying.'
-    )
-    sys_text = ("\n\n".join(sys_parts) + "\n\n" + verifier_instruction) if sys_parts else verifier_instruction
-
-    # Keep the latest user request intact; include brief recent history if multi-turn.
-    if not conv_turns:
-        request_block = ""
-    elif len(conv_turns) == 1:
-        request_block = conv_turns[0][1]
-    else:
-        prior = conv_turns[:-1][-4:]
-        hist_lines = [f"[{r.upper()}]: {_clip_snippet(t, 800)}" for r, t in prior if t.strip()]
-        last_role, last_txt = conv_turns[-1]
-        request_block = (
-            ("Recent conversation context:\n" + "\n\n".join(hist_lines) + "\n\n---\n\n") if hist_lines else ""
-        ) + f"Current request ({last_role}):\n{last_txt}"
-
+    Preserves `messages` verbatim as the leading prefix so the engine reuses 100% of the hot KV cache
+    of the conversation (>3,800 tok/s) instead of re-prefilling from token 0.
+    """
     # Drop aborted / low-confidence pruned traces from verifier context so the verifier stays crisp.
     pool = [c for c in cands if not c.aborted and c.content and c.content.strip()]
     if not pool:
@@ -467,18 +451,29 @@ def build_verifier_messages(messages: list[dict], cands: list[Candidate], max_sn
     for idx, c in enumerate(pool, 1):
         key = extract_consensus_key(c)
         tag = f" [extracted: {key[1]}]" if (key and key[0] in ("mc", "boxed")) else ""
-        cand_blocks.append(f"### Candidate {idx}{tag}\n{_clip_snippet(c.content, max_snippet)}")
+        parts = []
+        if max_reasoning > 0 and c.reasoning and c.reasoning.strip():
+            parts.append(f"Reasoning excerpt:\n{_clip_snippet(c.reasoning, max_reasoning)}")
+        parts.append(f"Answer:\n{_clip_snippet(c.content, max_snippet)}")
+        cand_blocks.append(f"### Candidate {idx}{tag}\n" + "\n\n".join(parts))
 
-    user_prompt = (
-        f"{request_block}\n\n"
-        "---\n"
-        f"Below are {len(pool)} independent candidate answers. Verify them critically and produce the single best final answer:\n\n"
+    verifier_turn = (
+        f"Verification task: Below are {len(pool)} independent candidate answers to the request above. "
+        "Carefully verify every fact, calculation, logical step, and code detail from first principles. "
+        "Do NOT blindly follow a majority vote if you spot an error.\n"
+        "Output ONLY the single best, strictly correct final answer, strictly preserving the language, tone, "
+        "and output format requested above (e.g., exact JSON, code, or multiple-choice ending like "
+        '"the answer is (X)"). Do NOT refer to the candidates or mention that you are verifying.\n\n'
         + "\n\n".join(cand_blocks)
     )
-    return [
-        {"role": "system", "content": sys_text},
-        {"role": "user", "content": user_prompt},
-    ]
+    prefix = [dict(m) for m in messages]
+    if prefix and prefix[-1].get("role") == "user":
+        prefix.append({
+            "role": "assistant",
+            "content": "(Comparing independent candidate answers for verification.)",
+        })
+    prefix.append({"role": "user", "content": verifier_turn})
+    return prefix
 
 
 def _trim_logprobs(entries: list[dict[str, Any]], top_k: int) -> list[dict[str, Any]]:
@@ -597,6 +592,8 @@ def run_deep(svc, messages, tools, kw, ids, thinking, max_new, sampling, cancel)
     base_sampling = dict(sampling or {})
     base_sampling["temperature"] = opts["temperature"]
     base_sampling["top_p"] = opts["top_p"]
+    if thinking and max_new and int(max_new) >= 512 and opts["think_budget_ratio"] > 0.0:
+        base_sampling["_req_think_budget"] = max(256, int(int(max_new) * opts["think_budget_ratio"]))
     if deepconf_on:
         base_sampling["logprobs"] = True
         base_sampling["top_logprobs"] = internal_top_k
@@ -606,6 +603,7 @@ def run_deep(svc, messages, tools, kw, ids, thinking, max_new, sampling, cancel)
     total_tokens = 0
     first_reused = 0
     early_tool_agree = False
+    early_conf_agree = False
     ref_conf: float | None = None
 
     for i in range(n):
@@ -667,6 +665,32 @@ def run_deep(svc, messages, tools, kw, ids, thinking, max_new, sampling, cancel)
                 early_tool_agree = True
                 break
 
+        # High-confidence 2/2 early exit on text: when Pass 1 & Pass 2 agree on the exact consensus key
+        # with strong DeepConf confidence (>= early_exit_conf over >= 1 full window), Pass 3 is redundant.
+        if (
+            deepconf_on
+            and not tools
+            and i == 1
+            and n >= 3
+            and len(cands) == 2
+            and opts["early_exit_conf"] > 0.0
+            and _is_usable(cands[0])
+            and _is_usable(cands[1])
+            and cands[0].finish == "stop"
+            and cands[1].finish == "stop"
+            and cands[0].confidence_tokens >= opts["window"]
+            and cands[1].confidence_tokens >= opts["window"]
+            and cands[0].min_group_conf is not None
+            and cands[1].min_group_conf is not None
+            and cands[0].min_group_conf >= opts["early_exit_conf"]
+            and cands[1].min_group_conf >= opts["early_exit_conf"]
+        ):
+            k0 = extract_consensus_key(cands[0])
+            k1 = extract_consensus_key(cands[1])
+            if k0 is not None and k0 == k1:
+                early_conf_agree = True
+                break
+
     if cancel.is_set() or not cands:
         yield "done", {
             "finish": "cancel" if cancel.is_set() else "stop",
@@ -683,6 +707,7 @@ def run_deep(svc, messages, tools, kw, ids, thinking, max_new, sampling, cancel)
         opts["verifier"]
         and not unanimous
         and not early_tool_agree
+        and not early_conf_agree
         and not any_tools
         and len(surviving_usable) >= 2
         and not cancel.is_set()
@@ -694,17 +719,21 @@ def run_deep(svc, messages, tools, kw, ids, thinking, max_new, sampling, cancel)
 
     if use_verifier:
         verifier_used = True
-        verify_messages = build_verifier_messages(messages, cands, opts["max_snippet_chars"])
+        verify_messages = build_verifier_messages(
+            messages, cands, opts["max_snippet_chars"], max_reasoning=opts["max_reasoning_chars"]
+        )
         verify_kw = {k: v for k, v in (kw or {}).items() if not k.startswith("_")}
         verify_sampling = {
             k: v for k, v in (sampling or {}).items()
             if k not in (
-                "_prefill", "_blocked", "_think_resume", "_think_max",
+                "_prefill", "_blocked", "_think_resume", "_think_max", "_req_think_budget",
                 "stop", "stop_sequences", "seed", "logprobs", "top_logprobs",
             )
         }
         verify_sampling["temperature"] = opts["verifier_temperature"]
         verify_sampling["top_p"] = opts["top_p"]
+        if thinking and max_new and int(max_new) >= 512 and opts["think_budget_ratio"] > 0.0:
+            verify_sampling["_req_think_budget"] = max(256, int(int(max_new) * opts["think_budget_ratio"]))
         if client_lp_k is not None:
             verify_sampling["logprobs"] = True
             verify_sampling["top_logprobs"] = client_lp_k
@@ -752,6 +781,7 @@ def run_deep(svc, messages, tools, kw, ids, thinking, max_new, sampling, cancel)
     aborted_n = sum(1 for c in cands if c.aborted)
     mode_tag = (
         "tool-2/2" if early_tool_agree else
+        "deepconf-2/2" if early_conf_agree else
         "unanimous" if unanimous else
         "verifier" if verifier_won else
         "verifier-fallback" if verifier_used else

@@ -3755,7 +3755,26 @@ void spec_step(Model& M, ik2::draft::Drafter* drafter, int anchor, int P, int B,
     if (!raw) raw = dalloc<float>(c.C), anchor_h = dalloc<float>(c.C);
     embed_row(M, anchor, raw, anchor_h);
     int dr[kBlockMax];
-    ik2::draft::propose(drafter, anchor, anchor_h, P, nullptr, c.n_rows, c.n_vocab, dr, B - 1);
+    static const bool pointmass_spec = getenv("IK2_SPEC_POINTMASS") && atoi(getenv("IK2_SPEC_POINTMASS"));
+    const bool use_dist_spec = (sc.temp > 0) && !pointmass_spec;
+    std::vector<std::vector<std::pair<int, double>>> q_dists;
+    if (use_dist_spec) {
+        q_dists.resize((size_t) (B - 1));
+        auto pick_fn = [&](int t, const int* idx, const float* val, int cnt) -> int {
+            if (cnt <= 0) {
+                q_dists[(size_t) t] = {{0, 1.0}};
+                return 0;
+            }
+            std::vector<std::pair<float, int>> dcd((size_t) cnt);
+            for (int i = 0; i < cnt; ++i) dcd[(size_t) i] = {val[i], idx[i]};
+            q_dists[(size_t) t] = sample_dist(dcd, sc);
+            return sample_from(q_dists[(size_t) t], *sc.rng);
+        };
+        ik2::draft::propose_sample(drafter, anchor, anchor_h, P, nullptr, c.n_rows, c.n_vocab, c.logit_cap,
+                                   B - 1, pick_fn, dr);
+    } else {
+        ik2::draft::propose(drafter, anchor, anchor_h, P, nullptr, c.n_rows, c.n_vocab, dr, B - 1);
+    }
     int tk[kBlockMax];
     tk[0] = anchor;
     for (int j = 1; j < B; ++j) tk[j] = dr[j - 1];
@@ -3769,8 +3788,10 @@ void spec_step(Model& M, ik2::draft::Drafter* drafter, int anchor, int P, int B,
         for (int j = 0; j < n; ++j) next.push_back(dr[j]);
         next.push_back(g[n]);
     } else {
-        // the drafts are the drafter's argmax (a point mass): accept draft d with the target's probability of it,
-        // else sample the target's distribution without d - the target's distribution exactly
+        // Lossless speculative sampling (Leviathan et al. 2023):
+        //   - When use_dist_spec: accept d ~ q with min(1, p(d)/q(d)), else sample residual norm(max(0, p - q)).
+        //   - When pointmass_spec: q(d)=1 point-mass argmax fallback (accept with p(d), else sample p without d).
+        // Both preserve the target distribution p(x) identically.
         fast_block(M, tk, B, P, OutMode::kCand, lo, nullptr, slot);
         for (int j = 0; j < B; ++j) {
             std::vector<std::pair<float, int>> cd;
@@ -3786,14 +3807,46 @@ void spec_step(Model& M, ik2::draft::Drafter* drafter, int anchor, int P, int B,
                 next.push_back(sample_from(dist, *sc.rng));
                 break;
             }
-            double pd = 0;
+            double pd = 0.0;
             for (const auto& e : dist)
-                if (e.first == dr[j]) pd = e.second;
-            if (std::uniform_real_distribution<double>(0, 1)(*sc.rng) < pd) {
-                next.push_back(dr[j]);
+                if (e.first == dr[j]) {
+                    pd = e.second;
+                    break;
+                }
+            if (use_dist_spec) {
+                const auto& q = q_dists[(size_t) j];
+                double qd = 0.0;
+                for (const auto& e : q)
+                    if (e.first == dr[j]) {
+                        qd = e.second;
+                        break;
+                    }
+                const double acc_p = (qd > 0.0) ? std::min(1.0, pd / qd) : 0.0;
+                if (std::uniform_real_distribution<double>(0, 1)(*sc.rng) < acc_p) {
+                    next.push_back(dr[j]);
+                } else {
+                    std::vector<std::pair<int, double>> res;
+                    res.reserve(dist.size());
+                    for (const auto& pe : dist) {
+                        double qv = 0.0;
+                        for (const auto& qe : q)
+                            if (qe.first == pe.first) {
+                                qv = qe.second;
+                                break;
+                            }
+                        const double diff = pe.second - qv;
+                        if (diff > 0.0) res.push_back({pe.first, diff});
+                    }
+                    next.push_back(res.empty() ? sample_from(dist, *sc.rng) : sample_from(res, *sc.rng));
+                    break;
+                }
             } else {
-                next.push_back(sample_from(dist, *sc.rng, dr[j]));
-                break;
+                if (std::uniform_real_distribution<double>(0, 1)(*sc.rng) < pd) {
+                    next.push_back(dr[j]);
+                } else {
+                    next.push_back(sample_from(dist, *sc.rng, dr[j]));
+                    break;
+                }
             }
         }
     }

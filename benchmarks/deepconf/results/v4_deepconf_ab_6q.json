@@ -1,0 +1,63 @@
+{
+  "model": "inkling-2-mini-deep",
+  "n": 6,
+  "correct": 4,
+  "accuracy": 0.6667,
+  "total_tokens": 70381,
+  "rows": [
+    {
+      "key": "biology:0",
+      "gold": "B",
+      "base_ok": true,
+      "ans": "B",
+      "ok": true,
+      "tokens": 1874,
+      "elapsed_s": 17.54
+    },
+    {
+      "key": "business:16",
+      "gold": "F",
+      "base_ok": false,
+      "ans": "F",
+      "ok": true,
+      "tokens": 13947,
+      "elapsed_s": 93.27
+    },
+    {
+      "key": "health:16",
+      "gold": "A",
+      "base_ok": true,
+      "ans": "A",
+      "ok": true,
+      "tokens": 11111,
+      "elapsed_s": 87.78
+    },
+    {
+      "key": "law:4",
+      "gold": "E",
+      "base_ok": false,
+      "ans": "E",
+      "ok": true,
+      "tokens": 16342,
+      "elapsed_s": 129.05
+    },
+    {
+      "key": "law:8",
+      "gold": "A",
+      "base_ok": false,
+      "ans": "C",
+      "ok": false,
+      "tokens": 21842,
+      "elapsed_s": 161.48
+    },
+    {
+      "key": "philosophy:8",
+      "gold": "D",
+      "base_ok": false,
+      "ans": "J",
+      "ok": false,
+      "tokens": 5265,
+      "elapsed_s": 54.73
+    }
+  ]
+}

@@ -51,6 +51,7 @@ token-savings.json*
 /build-maya*.bat
 
 # image encoder (setup.py --vision): build output and the generated build script
+/build-vision
 build-vision*/
 build-vision.bat
 

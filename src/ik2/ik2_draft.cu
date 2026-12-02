@@ -240,6 +240,12 @@ struct Drafter {
     int* d_ctx_pos = nullptr;  // device [1]: {pos0}
     // Unified context-length CUDA Graphs for propose(): 1 graph per proposal width (1..kBlock-1), zero tier-switch stalls
     DraftGraph graphs[kBlock];
+    DraftGraph base_graphs[kBlock];   // 5-layer + base head prefix graph for propose_sample (temp > 0)
+    // Candidate extraction buffers for lossless speculative sampling (allocated lazily on first temp > 0 call)
+    int* cand_part = nullptr;
+    int* cand_d = nullptr;
+    int* cand_h = nullptr;
+    int cand_vocab = 0;
     // CUDA Graphs for decode write_context (m = 1..kBlock): eliminates 36 ungraphed launches per plain/spec step
     DraftGraph ctx_graphs[kBlock + 1];
     const float* ctx_graph_taps = nullptr;
@@ -769,8 +775,8 @@ void set_f_rnn(Drafter* d, const float* taps, int ld, int row) {
                d->eps, d->f_rnn, d->s);
 }
 
-static void propose_launches(Drafter* d, const float* anchor_h, const uint16_t* lm_f16, int n_rows,
-                             int n_vocab, int proposals) {
+static void propose_base_launches(Drafter* d, const float* anchor_h, const uint16_t* lm_f16, int n_rows,
+                                  int proposals) {
     const int C = d->C, T = kBlock;
     cu(cudaMemcpyAsync(d->d_meta, d->h_meta, 2 * sizeof(int), cudaMemcpyHostToDevice, d->s), "meta");
     init_block_kernel_d<<<dim3((unsigned) ((C + 255) / 256), (unsigned) T), 256, 0, d->s>>>(
@@ -793,6 +799,13 @@ static void propose_launches(Drafter* d, const float* anchor_h, const uint16_t* 
     } else {
         gemm_h(d, lm_f16, n_rows, C, d->x16, proposals, d->base, fld);
     }
+}
+
+static void propose_launches(Drafter* d, const float* anchor_h, const uint16_t* lm_f16, int n_rows,
+                             int n_vocab, int proposals) {
+    const int C = d->C;
+    const int fld = d->fold_ld > 0 ? d->fold_ld : n_rows;
+    propose_base_launches(d, anchor_h, lm_f16, n_rows, proposals);
     const int shortlist_n = (n_vocab + 31) / 32;
     if (d->shortlist)
         draft_shortlist<<<dim3((n_vocab + 127) / 128, proposals), 128, 0, d->s>>>(
@@ -838,6 +851,9 @@ void propose(Drafter* d, int anchor, const float* anchor_h, int P, const uint16_
                 if (d->graphs[p].exec) cudaGraphExecDestroy(d->graphs[p].exec);
                 if (d->graphs[p].graph) cudaGraphDestroy(d->graphs[p].graph);
                 d->graphs[p] = {};
+                if (d->base_graphs[p].exec) cudaGraphExecDestroy(d->base_graphs[p].exec);
+                if (d->base_graphs[p].graph) cudaGraphDestroy(d->base_graphs[p].graph);
+                d->base_graphs[p] = {};
             }
             d->graph_anchor_h = anchor_h;
             d->graph_head_q8 = d->head_q8;
@@ -869,6 +885,105 @@ void propose(Drafter* d, int anchor, const float* anchor_h, int P, const uint16_
     }
     cu(cudaStreamSynchronize(d->s), "propose");
     std::memcpy(out, d->h_out, proposals * sizeof(int));
+}
+
+void propose_sample(Drafter* d, int anchor, const float* anchor_h, int P, const uint16_t* lm_f16, int n_rows,
+                    int n_vocab, float logit_cap, int proposals,
+                    const std::function<int(int, const int*, const float*, int)>& pick_fn, int* out) {
+    constexpr int kDraftCandK = 64;
+    constexpr int kDraftCandCap = 256;
+    if (!d->cand_d || d->cand_vocab < n_vocab) {
+        if (d->cand_part) cudaFree(d->cand_part);
+        if (d->cand_d) cudaFree(d->cand_d);
+        if (d->cand_h) cudaFreeHost(d->cand_h);
+        d->cand_part = dalloc<int>(k::cand_scratch(n_vocab));
+        d->cand_d = dalloc<int>(2 + 2 * kDraftCandCap);
+        cu(cudaHostAlloc(&d->cand_h, (size_t) (2 + 2 * kDraftCandCap) * sizeof(int), cudaHostAllocPortable),
+           "draft cand_h");
+        d->cand_vocab = n_vocab;
+    }
+
+    d->h_meta[0] = P;
+    d->h_meta[1] = anchor;
+    static const bool graph_on = !getenv("IK2_GRAPH") || atoi(getenv("IK2_GRAPH")) != 0;
+    const bool use_graph = graph_on && !lm_f16 && d->head_q8 && proposals >= 1 && proposals < kBlock;
+    if (use_graph) {
+        if (d->graph_anchor_h != anchor_h || d->graph_head_q8 != d->head_q8 || d->graph_n_rows != n_rows ||
+            d->graph_n_vocab != n_vocab) {
+            cu(cudaStreamSynchronize(d->s), "graph reset");
+            for (int p = 0; p < kBlock; ++p) {
+                if (d->graphs[p].exec) cudaGraphExecDestroy(d->graphs[p].exec);
+                if (d->graphs[p].graph) cudaGraphDestroy(d->graphs[p].graph);
+                d->graphs[p] = {};
+                if (d->base_graphs[p].exec) cudaGraphExecDestroy(d->base_graphs[p].exec);
+                if (d->base_graphs[p].graph) cudaGraphDestroy(d->base_graphs[p].graph);
+                d->base_graphs[p] = {};
+            }
+            d->graph_anchor_h = anchor_h;
+            d->graph_head_q8 = d->head_q8;
+            d->graph_n_rows = n_rows;
+            d->graph_n_vocab = n_vocab;
+        }
+        DraftGraph& G = d->base_graphs[proposals];
+        if (!G.exec) {
+            if (!d->cublas_warmed) {
+                propose_base_launches(d, anchor_h, lm_f16, n_rows, proposals);
+                cu(cudaStreamSynchronize(d->s), "propose_base warm");
+                d->cublas_warmed = true;
+                cu(cudaStreamBeginCapture(d->s, cudaStreamCaptureModeGlobal), "propose_base capture begin");
+                propose_base_launches(d, anchor_h, lm_f16, n_rows, proposals);
+                cu(cudaStreamEndCapture(d->s, &G.graph), "propose_base capture end");
+                cu(cudaGraphInstantiate(&G.exec, G.graph, 0), "propose_base graph inst");
+            } else {
+                cu(cudaStreamBeginCapture(d->s, cudaStreamCaptureModeGlobal), "propose_base capture begin");
+                propose_base_launches(d, anchor_h, lm_f16, n_rows, proposals);
+                cu(cudaStreamEndCapture(d->s, &G.graph), "propose_base capture end");
+                cu(cudaGraphInstantiate(&G.exec, G.graph, 0), "propose_base graph inst");
+                cu(cudaGraphLaunch(G.exec, d->s), "propose_base graph launch");
+            }
+        } else {
+            cu(cudaGraphLaunch(G.exec, d->s), "propose_base graph launch");
+        }
+    } else {
+        propose_base_launches(d, anchor_h, lm_f16, n_rows, proposals);
+    }
+
+    const int C = d->C;
+    const int fld = d->fold_ld > 0 ? d->fold_ld : n_rows;
+    const float bound = logit_cap > 0.0f ? logit_cap : 64.0f;
+    cu(cudaMemsetAsync(d->state, 0, d->R * 4, d->s), "state");
+    const int rnn_n = 3 * d->R, rnn_k = 2 * d->R + 2 * C;
+    for (int t = 0; t < proposals; ++t) {
+        k::rnn_inputs(d->state, d->w1, d->toks + t, d->h + (size_t) (t + 1) * C, d->f_rnn, d->R, C, d->rnn_in, d->s);
+        if ((rnn_k & 7) == 0)
+            k::draft_mv_bf16_bf16(d->rnn_w, rnn_n, rnn_k, d->rnn_in, d->proj, d->s);
+        else
+            gemm_bf(d, d->rnn_w, rnn_n, rnn_k, d->rnn_in, 1, d->proj, rnn_n);
+        k::rnn_gates(d->proj, d->rnn_b, d->R, d->state, d->latent, d->s);
+        float* row_logits = d->base + (size_t) t * fld;
+        if (d->fold_w_q8) {
+            k::gemv_q8_softcap_logits(d->fold_w_q8, fld, d->fold_scale, d->latent, row_logits, d->fold_b,
+                                      d->R, n_vocab, logit_cap, row_logits, d->s);
+        } else {
+            k::gemv_f16_softcap_logits(d->fold_w, fld, d->latent, row_logits, d->fold_b,
+                                       d->R, n_vocab, logit_cap, row_logits, d->s);
+        }
+        k::cand_topk(row_logits, n_vocab, -bound, bound, kDraftCandK, kDraftCandCap, d->cand_part, d->cand_d, d->s);
+        cu(cudaMemcpyAsync(d->cand_h, d->cand_d, (size_t) (2 + 2 * kDraftCandCap) * sizeof(int),
+                           cudaMemcpyDeviceToHost, d->s),
+           "draft cand_h d2h");
+        cu(cudaStreamSynchronize(d->s), "propose_sample step");
+        const int cnt = std::min(d->cand_h[0], kDraftCandCap);
+        const int* idx = d->cand_h + 2;
+        const float* val = (const float*) (d->cand_h + 2 + kDraftCandCap);
+        const int tok = pick_fn(t, idx, val, cnt);
+        out[t] = tok;
+        d->h_out[t] = tok;
+        if (t + 1 < proposals) {
+            cu(cudaMemcpyAsync(d->toks + t + 1, d->h_out + t, sizeof(int), cudaMemcpyHostToDevice, d->s),
+               "draft tok h2d");
+        }
+    }
 }
 
 size_t bytes(const Drafter* d) { return d->vram; }

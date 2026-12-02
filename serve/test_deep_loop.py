@@ -215,7 +215,7 @@ class DeepLoopTests(unittest.TestCase):
             {"chunks": spiral_chunks},
         ], engine_logprobs=20)
         cancel = threading.Event()
-        req = {"model": "inkling-2-mini-deep", "deep_loop": {"window": 8, "abort_warmup": 8, "abort_ratio": 0.65}}
+        req = {"model": "inkling-2-mini-deep", "deep_loop": {"window": 8, "abort_warmup": 8, "abort_ratio": 0.65, "early_exit_conf": 0.0}}
         out = list(deep_loop.run_deep(svc, [{"role": "user", "content": "Hard Q"}], None, {}, [1, 2], True, 1024, req, cancel))
         self.assertFalse(cancel.is_set())
         self.assertEqual(len(svc.calls), 3)           # verifier NOT called!
@@ -255,6 +255,58 @@ class DeepLoopTests(unittest.TestCase):
         self.assertEqual(len(svc.prepare_calls), 0)
         contents = "".join(x.text for k, x in out if k == "event" and x.kind == "content")
         self.assertIn("(E)", contents)
+
+    def test_high_conf_two_of_two_early_exit(self):
+        # Pass 0 & 1 agree on (D) with conf >= 4.0 over >= window tokens -> Pass 2 skipped!
+        svc = FakeService([
+            {"reasoning": "clean1", "reasoning_lp": _mk_lp_entries(16, -5.2), "content": "the answer is (D)", "tokens": 20},
+            {"reasoning": "clean2", "reasoning_lp": _mk_lp_entries(16, -4.8), "content": "the answer is (D)", "tokens": 20},
+            {"reasoning": "unused", "reasoning_lp": _mk_lp_entries(16, -5.0), "content": "the answer is (X)", "tokens": 20},
+        ], engine_logprobs=20)
+        req = {"model": "inkling-2-mini-deep", "deep_loop": {"window": 8, "early_exit_conf": 4.0}}
+        out = list(deep_loop.run_deep(svc, [{"role": "user", "content": "Q"}], None, {}, [1, 2], True, 1024, req, threading.Event()))
+        self.assertEqual(len(svc.calls), 2)
+        self.assertEqual(len(svc.prepare_calls), 0)
+        contents = "".join(x.text for k, x in out if k == "event" and x.kind == "content")
+        self.assertIn("(D)", contents)
+
+        # Low-confidence 2/2 agreement (3.2 < 4.0) MUST still run Pass 3!
+        svc_low = FakeService([
+            {"reasoning": "shaky1", "reasoning_lp": _mk_lp_entries(16, -3.2), "content": "the answer is (D)", "tokens": 20},
+            {"reasoning": "shaky2", "reasoning_lp": _mk_lp_entries(16, -3.3), "content": "the answer is (D)", "tokens": 20},
+            {"reasoning": "pass3", "reasoning_lp": _mk_lp_entries(16, -5.0), "content": "the answer is (D)", "tokens": 20},
+        ], engine_logprobs=20)
+        list(deep_loop.run_deep(svc_low, [{"role": "user", "content": "Q"}], None, {}, [1, 2], True, 1024, req, threading.Event()))
+        self.assertEqual(len(svc_low.calls), 3)
+
+    def test_verifier_preserves_prefix_and_includes_reasoning(self):
+        msgs = [
+            {"role": "system", "content": "You are a concise tutor."},
+            {"role": "user", "content": "Compute 17 * 23."},
+        ]
+        cands = [
+            deep_loop.Candidate(index=0, reasoning="17*20=340, 17*3=51, sum=391", content="the answer is (A)", min_group_conf=5.1),
+            deep_loop.Candidate(index=1, reasoning="17*23=381", content="the answer is (B)", min_group_conf=3.4),
+        ]
+        vmsgs = deep_loop.build_verifier_messages(msgs, cands, max_snippet=1000, max_reasoning=400)
+        # Prefix matches original `msgs` verbatim so KV prefix cache is 100% reused!
+        self.assertEqual(vmsgs[:2], msgs)
+        self.assertEqual(vmsgs[2]["role"], "assistant")
+        self.assertEqual(vmsgs[-1]["role"], "user")
+        self.assertIn("Reasoning excerpt:", vmsgs[-1]["content"])
+        self.assertIn("17*20=340", vmsgs[-1]["content"])
+
+    def test_think_budget_ratio_propagated(self):
+        svc = FakeService([
+            {"content": "the answer is (A)", "tokens": 20},
+            {"content": "the answer is (B)", "tokens": 20},
+            {"content": "the answer is (A)", "tokens": 20},
+            {"content": "the answer is (A)", "tokens": 20},
+        ])
+        list(deep_loop.run_deep(svc, [{"role": "user", "content": "Q"}], None, {}, [1, 2], True, 8192,
+                                {"model": "inkling-2-mini-deep"}, threading.Event()))
+        self.assertEqual(svc.calls[0]["sampling"].get("_req_think_budget"), 6144)
+        self.assertEqual(svc.calls[3]["sampling"].get("_req_think_budget"), 6144)
 
 
 if __name__ == "__main__":

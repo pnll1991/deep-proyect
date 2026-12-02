@@ -7128,6 +7128,135 @@ void argmax_gemv_q8(const int8_t* W_q8, int ld, const float* row_scale, const fl
     argmax_final_kernel<<<1, 256, 0, s>>>(B, 1, out);
     check("argmax_gemv_q8_final");
 }
+__global__ void __launch_bounds__(128)
+gemv_q8_softcap_logits_kernel(const int8_t* __restrict__ W, int ld, const float* __restrict__ row_scale,
+                              const float* __restrict__ x, const float* __restrict__ base,
+                              const uint16_t* __restrict__ bias_f16, int R, int n, float cap, bool use_smem,
+                              float* __restrict__ out) {
+    extern __shared__ float sx[];
+    if (use_smem) {
+        for (int r = threadIdx.x; r < R; r += blockDim.x) sx[r] = x[r] * row_scale[r];
+        __syncthreads();
+    }
+    const int gtid = blockIdx.x * blockDim.x + threadIdx.x;
+    const int gstride = gridDim.x * blockDim.x;
+    const float inv_cap = cap > 0.0f ? (1.0f / cap) : 0.0f;
+    const bool vec8 = (((uintptr_t) W & 7) == 0) && ((ld & 7) == 0) && (((uintptr_t) out & 15) == 0) &&
+                      (!base || ((uintptr_t) base & 15) == 0) && (!bias_f16 || ((uintptr_t) bias_f16 & 15) == 0);
+    if (vec8) {
+        const int n8 = n >> 3;
+        for (int v8 = gtid; v8 < n8; v8 += gstride) {
+            const int v = v8 << 3;
+            float d0 = 0.0f, d1 = 0.0f, d2 = 0.0f, d3 = 0.0f;
+            float d4 = 0.0f, d5 = 0.0f, d6 = 0.0f, d7 = 0.0f;
+            const int8_t* wr = W + v;
+#pragma unroll 4
+            for (int r = 0; r < R; ++r, wr += ld) {
+                const float xr = use_smem ? sx[r] : (__ldg(x + r) * __ldg(row_scale + r));
+                const uint2 w8 = __ldg((const uint2*) wr);
+                const float4 f0 = i8x4_to_f32_exact(w8.x), f1 = i8x4_to_f32_exact(w8.y);
+                d0 = fmaf(f0.x, xr, d0);
+                d1 = fmaf(f0.y, xr, d1);
+                d2 = fmaf(f0.z, xr, d2);
+                d3 = fmaf(f0.w, xr, d3);
+                d4 = fmaf(f1.x, xr, d4);
+                d5 = fmaf(f1.y, xr, d5);
+                d6 = fmaf(f1.z, xr, d6);
+                d7 = fmaf(f1.w, xr, d7);
+            }
+            if (base) {
+                const float4 bs0 = __ldg((const float4*) (base + v));
+                const float4 bs1 = __ldg((const float4*) (base + v + 4));
+                d0 += bs0.x, d1 += bs0.y, d2 += bs0.z, d3 += bs0.w;
+                d4 += bs1.x, d5 += bs1.y, d6 += bs1.z, d7 += bs1.w;
+            }
+            if (bias_f16) {
+                const uint4 b8 = __ldg((const uint4*) (bias_f16 + v));
+                const float2 f0 = u32_to_f2(b8.x), f1 = u32_to_f2(b8.y);
+                const float2 f2 = u32_to_f2(b8.z), f3 = u32_to_f2(b8.w);
+                d0 += f0.x, d1 += f0.y, d2 += f1.x, d3 += f1.y;
+                d4 += f2.x, d5 += f2.y, d6 += f3.x, d7 += f3.y;
+            }
+            if (cap > 0.0f) {
+                d0 = cap * tanhf(d0 * inv_cap);
+                d1 = cap * tanhf(d1 * inv_cap);
+                d2 = cap * tanhf(d2 * inv_cap);
+                d3 = cap * tanhf(d3 * inv_cap);
+                d4 = cap * tanhf(d4 * inv_cap);
+                d5 = cap * tanhf(d5 * inv_cap);
+                d6 = cap * tanhf(d6 * inv_cap);
+                d7 = cap * tanhf(d7 * inv_cap);
+            }
+            *(float4*) (out + v) = make_float4(d0, d1, d2, d3);
+            *(float4*) (out + v + 4) = make_float4(d4, d5, d6, d7);
+        }
+        for (int v = (n8 << 3) + gtid; v < n; v += gstride) {
+            float d = 0.0f;
+            const int8_t* wr = W + v;
+            for (int r = 0; r < R; ++r, wr += ld)
+                d = fmaf((float) __ldg(wr), use_smem ? sx[r] : (__ldg(x + r) * __ldg(row_scale + r)), d);
+            if (base) d += __ldg(base + v);
+            if (bias_f16) d += h2f(__ldg(bias_f16 + v));
+            if (cap > 0.0f) d = cap * tanhf(d * inv_cap);
+            out[v] = d;
+        }
+    } else {
+        for (int v = gtid; v < n; v += gstride) {
+            float d = 0.0f;
+            const int8_t* wr = W + v;
+            for (int r = 0; r < R; ++r, wr += ld)
+                d = fmaf((float) __ldg(wr), use_smem ? sx[r] : (__ldg(x + r) * __ldg(row_scale + r)), d);
+            if (base) d += __ldg(base + v);
+            if (bias_f16) d += h2f(__ldg(bias_f16 + v));
+            if (cap > 0.0f) d = cap * tanhf(d * inv_cap);
+            out[v] = d;
+        }
+    }
+}
+__global__ void __launch_bounds__(128)
+gemv_f16_softcap_logits_kernel(const uint16_t* __restrict__ W, int ld, const float* __restrict__ x,
+                               const float* __restrict__ base, const uint16_t* __restrict__ bias_f16,
+                               int R, int n, float cap, bool use_smem, float* __restrict__ out) {
+    extern __shared__ float sx[];
+    if (use_smem) {
+        for (int r = threadIdx.x; r < R; r += blockDim.x) sx[r] = x[r];
+        __syncthreads();
+    }
+    const int gtid = blockIdx.x * blockDim.x + threadIdx.x;
+    const int gstride = gridDim.x * blockDim.x;
+    const float inv_cap = cap > 0.0f ? (1.0f / cap) : 0.0f;
+    for (int v = gtid; v < n; v += gstride) {
+        float d = 0.0f;
+        const uint16_t* wr = W + v;
+        for (int r = 0; r < R; ++r, wr += ld)
+            d = fmaf(h2f(__ldg(wr)), use_smem ? sx[r] : __ldg(x + r), d);
+        if (base) d += __ldg(base + v);
+        if (bias_f16) d += h2f(__ldg(bias_f16 + v));
+        if (cap > 0.0f) d = cap * tanhf(d * inv_cap);
+        out[v] = d;
+    }
+}
+void gemv_q8_softcap_logits(const int8_t* W_q8, int ld, const float* row_scale, const float* x, const float* base,
+                            const uint16_t* bias_f16, int R, int n, float cap, float* out, cudaStream_t s) {
+    if (n <= 0) return;
+    const bool vec8 = (((uintptr_t) W_q8 & 7) == 0) && ((ld & 7) == 0) && (((uintptr_t) out & 15) == 0) &&
+                      (!base || ((uintptr_t) base & 15) == 0) && (!bias_f16 || ((uintptr_t) bias_f16 & 15) == 0);
+    const int nv = std::max(1, vec8 ? (n >> 3) : n);
+    const int B = std::min(256, std::max(1, (nv + 127) / 128));
+    const bool use_smem = R <= 4096;
+    const size_t smem = use_smem ? (size_t) R * sizeof(float) : 0;
+    gemv_q8_softcap_logits_kernel<<<B, 128, smem, s>>>(W_q8, ld, row_scale, x, base, bias_f16, R, n, cap, use_smem, out);
+    check("gemv_q8_softcap_logits");
+}
+void gemv_f16_softcap_logits(const uint16_t* W, int ld, const float* x, const float* base, const uint16_t* bias_f16,
+                             int R, int n, float cap, float* out, cudaStream_t s) {
+    if (n <= 0) return;
+    const int B = std::min(256, std::max(1, (n + 127) / 128));
+    const bool use_smem = R <= 4096;
+    const size_t smem = use_smem ? (size_t) R * sizeof(float) : 0;
+    gemv_f16_softcap_logits_kernel<<<B, 128, smem, s>>>(W, ld, x, base, bias_f16, R, n, cap, use_smem, out);
+    check("gemv_f16_softcap_logits");
+}
 void draft_mv_bf16_block(const uint16_t* w, int N, int K, const float* x, int T, float* y, int ldy, cudaStream_t s) {
     if (N <= 0 || T <= 0) return;
     if (T > 4 || (K & 7) != 0) {

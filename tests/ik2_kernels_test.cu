@@ -3332,6 +3332,20 @@ void test_round5_kernels() {
             char nm[80];
             std::snprintf(nm, sizeof nm, "argmax_gemv_q8 n=%d matches CPU ref", n);
             expect_true(nm, got == want);
+
+            // 1b. gemv_q8_softcap_logits in-place vs CPU FP64 softcap reference (lossless spec sampling at temp > 0)
+            const float cap = 30.0f;
+            k::gemv_q8_softcap_logits(dW, ld, ds, dx, db, dbias, R, n, cap, db, 0);
+            const auto got_lo = host(db, n);
+            double max_err = 0.0;
+            for (int v = 0; v < n; ++v) {
+                double acc = (double) base[v] + (double) __half2float(__ushort_as_half(bias[v]));
+                for (int r = 0; r < R; ++r) acc += (double) W[(size_t) r * ld + v] * ((double) x[r] * (double) row_scale[r]);
+                const double want_v = (double) cap * std::tanh(acc / (double) cap);
+                max_err = std::max(max_err, std::fabs((double) got_lo[v] - want_v));
+            }
+            std::snprintf(nm, sizeof nm, "gemv_q8_softcap_logits n=%d max_err<=1e-4", n);
+            expect_true(nm, max_err <= 1e-4);
             cudaFree(dW), cudaFree(ds), cudaFree(dx), cudaFree(db), cudaFree(dbias), cudaFree(dout);
         }
     }

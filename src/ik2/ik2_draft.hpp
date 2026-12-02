@@ -18,6 +18,7 @@
 #include <cuda_runtime.h>
 
 #include <cstdint>
+#include <functional>
 #include <string>
 #include <vector>
 
@@ -46,6 +47,12 @@ void set_f_rnn(Drafter* d, const float* taps, int ld, int row);
 /// lm_f16: the target's output head; n_vocab: the real rows (the argmax's range).
 void propose(Drafter* d, int anchor, const float* anchor_h, int P, const uint16_t* lm_f16, int n_rows, int n_vocab,
              int* out, int proposals = kBlock - 1);
+/// Lossless speculative sampling proposal (temp > 0): runs the draft transformer + base head once, then for each
+/// Markov step t = 0..proposals-1 computes exact softcapped draft logits in-place, extracts top candidates via
+/// k::cand_topk, invokes pick_fn(t, idx, val, count) to sample dr[t] ~ q_t, and feeds dr[t] into step t+1.
+void propose_sample(Drafter* d, int anchor, const float* anchor_h, int P, const uint16_t* lm_f16, int n_rows,
+                    int n_vocab, float logit_cap, int proposals,
+                    const std::function<int(int, const int*, const float*, int)>& pick_fn, int* out);
 /// The base logits through the target's head kept as planar Q8_0 (int8 [n_rows][C], FP16 scales [n_rows][C / 32]):
 /// propose's lm_f16 is not read then (the FP16 copy is fold()'s only).
 void set_head_q8(Drafter* d, const int8_t* q8, const uint16_t* q8d);

@@ -2666,10 +2666,17 @@ class Service:
         self.think_budget_max = 0
         # (MiniMax-M3.1 closes its reasoning with </mm:think>; its vocabulary may hold a plain "</think>" too)
         # (Hy4-flash with its suffixed </think:..>, which the pack's tokenizer names </think> in what the server reads)
+        # (Inkling 2 closes a thinking segment with <|end_message|><|message_model|><|content_text|>)
         end = _special_ids("</mm:think>") if getattr(template, "minimax", False) else \
             (_special_ids("</think%s>" % template.hy4_tag) or _special_ids("</think>")) \
-            if getattr(template, "hy4", False) else _special_ids("</think>")
+            if getattr(template, "hy4", False) else \
+            _special_ids("<|content_text|>") if getattr(template, "inkling", False) else \
+            _special_ids("</think>")
         self.think_end_id = end[0] if end else None
+        if getattr(template, "inkling", False) and self.think_end_id is not None:
+            self.think_close_ids = _special_ids("<|end_message|>") + _special_ids("<|message_model|>") + [self.think_end_id]
+        else:
+            self.think_close_ids = [self.think_end_id] if self.think_end_id is not None else []
         # the tokens the engine itself ends a request at, whatever the server does (see THINK_RESTARTS): a pack
         # tokenizer that names its "eos" (DeepSeek's, MiniMax's: their engines' --eos default) ends there only; the
         # GLM/Qwen engine ends at every turn-end token of its vocabulary (GLM: <|endoftext|>, <|user|>,
@@ -4378,7 +4385,8 @@ class Service:
         # reasoning, the first token that ends one is followed by the end of the thinking - this call stops there and
         # the next goes on with it (the engine's own close, its think_budget, comes later, for reasoning with none)
         soft, think_end = (sampling or {}).get("_think_soft"), (sampling or {}).get("_think_end")
-        soft_text = self._guard_piece() if isinstance(soft, int) and isinstance(think_end, int) else None
+        hard = (sampling or {}).get("_think_budget")
+        soft_text = self._guard_piece() if (isinstance(soft, int) or (isinstance(hard, int) and hard > 0)) and isinstance(think_end, int) else None
         tail_text = ""
         while True:
             last0 = getattr(self.engine, "last", None)
@@ -4403,7 +4411,9 @@ class Service:
                             soft_text = None            # (closed: by the model, or the engine's budget)
                         else:
                             tail_text = (tail_text + (soft_text(t) or ""))[-16:]
-                            if len(produced) >= soft and think_boundary(tail_text) and len(produced) < max_new - 1:
+                            soft_hit = isinstance(soft, int) and len(produced) >= soft and think_boundary(tail_text)
+                            hard_hit = isinstance(hard, int) and hard > 0 and len(produced) > hard
+                            if (soft_hit or hard_hit) and len(produced) < max_new - 1:
                                 closed = True
                     if guard is not None:
                         got += 1
@@ -4439,16 +4449,21 @@ class Service:
                 fresh = getattr(self.engine, "last", None)
                 if fresh is not None and fresh is not last0:
                     segments.append(fresh)
-            if closed:                                  # the budget, at a sentence's or line's end: the thinking ends
-                later = len(produced) - soft
-                canon = self._closed_as_rendered(ids, produced, think_end)
+            if closed:                                  # the budget, at a sentence's or line's end (or hard cap): the thinking ends
+                later = len(produced) - (soft if isinstance(soft, int) else (hard or len(produced)))
+                close_seq = getattr(self, "think_close_ids", None) or [think_end]
+                canon = self._closed_as_rendered(ids, produced, think_end) if len(close_seq) == 1 else None
                 if canon is not None:                   # (the engine goes on from a checkpoint inside the answer)
                     produced[:] = canon
+                    sent = len(produced)
+                    soft_text = None
+                    yield think_end
                 else:
-                    produced.append(think_end)
-                sent = len(produced)
-                soft_text = None
-                yield think_end
+                    produced.extend(close_seq)
+                    sent = len(produced)
+                    soft_text = None
+                    for tid in close_seq:
+                        yield tid
                 if guard is not None:
                     guard.thinking_closed(produced)
                 print(f"[maya] thinking reached its budget ({soft} tokens): closed at the end of a sentence or line, "
@@ -4639,15 +4654,11 @@ class Service:
                 # the thinking budget goes to the engine with the request: a reasoning block still open after that many
                 # tokens is closed there (its next token is </think>) and the answer follows in the same decode
                 in_think = bool(thinking) and self.think_end_id is not None   # (tracked with no budget too, #786)
-                budgeted = in_think and self.think_budget > 0   # (0 = no budget: the end token is still tracked)
-                # The thinking budget is the config's ("thinking_budget"); a request's max_tokens (or the context
-                # left) lowers it only when that output limit is tiny, THINK_TINY_LIMIT (1024) tokens or fewer - a
-                # side request such as a title, which must still get an answer: a reserve is kept for it (a quarter,
-                # with a preferred floor of MAYA_GLM_THINK_RESERVE, 1024, capped at half the limit). A larger
-                # limit is the client's cap on the whole output and leaves the budget alone: a chat client's
-                # max_tokens=4096 used to cut the thinking to ~3K tokens and close it while the model was still
-                # reasoning. The forced </think> also consumes one token of max_new, so account for it.
+                req_tb = (sampling or {}).get("_req_think_budget")
                 think_budget = self.think_budget
+                if isinstance(req_tb, int) and not isinstance(req_tb, bool) and req_tb > 0:
+                    think_budget = min(think_budget, req_tb) if think_budget > 0 else req_tb
+                budgeted = in_think and think_budget > 0   # (0 = no budget: the end token is still tracked)
                 # GLM-5.3, a request that asks for Max itself (asked_max) while the budget is the default: the long
                 # budget (think_budget_max, 65536; the owner, 2026-11-07) as far as its room allows - max_new (its
                 # max_tokens, or the context left) keeps THINK_LONG_RESERVE for the answer - and never below the

@@ -435,6 +435,12 @@ void argmax_gemv_f16(const uint16_t* W, int ld, const float* x, const float* bas
 /// *out = argmax over v < n of (base[v] + bias_f16[v] + sum_{r<R} (W_q8[r * ld + v] * row_scale[r]) * x[r]).
 void argmax_gemv_q8(const int8_t* W_q8, int ld, const float* row_scale, const float* x, const float* base,
                     const uint16_t* bias_f16, int R, int n, int* out, cudaStream_t s);
+/// Writes softcapped draft logits out[v] = softcap(base[v] + bias_f16[v] + sum_r (W_q8[r*ld+v]*row_scale[r])*x[r], cap)
+/// (out may alias base in-place). Used by lossless speculative sampling at temp > 0.
+void gemv_q8_softcap_logits(const int8_t* W_q8, int ld, const float* row_scale, const float* x, const float* base,
+                            const uint16_t* bias_f16, int R, int n, float cap, float* out, cudaStream_t s);
+void gemv_f16_softcap_logits(const uint16_t* W, int ld, const float* x, const float* base, const uint16_t* bias_f16,
+                             int R, int n, float cap, float* out, cudaStream_t s);
 /// Drafter BF16 weight x FP32 activation block GEMV (T = 1..4, K multiple of 8): replaces to_bf16 + cuBLAS M=1..4.
 void draft_mv_bf16_block(const uint16_t* w, int N, int K, const float* x, int T, float* y, int ldy, cudaStream_t s);
 /// Drafter BF16 weight x BF16 vector GEMV (T = 1, K multiple of 8): Markov RNN projection without cuBLAS M=1 overhead.
