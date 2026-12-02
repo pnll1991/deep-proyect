@@ -1,5 +1,7 @@
 # Investigación Empírica y Diseño de `deep-proyect`: Escalado de Inteligencia con CUDA `logprobs` + DeepConf en RTX 3090
 
+🌐 [**English (`DEEPCONF_RESEARCH.en.md`)**](DEEPCONF_RESEARCH.en.md) · **Español**
+
 Este documento resume los hallazgos experimentales obtenidos sobre **Inkling 2 Mini** (`26.4B` totales / `3.4B` activos en 3 bucles = 48 visitas lógicas por token) corriendo 100% local en una **NVIDIA RTX 3090 (24 GB GDDR6X)** y la evolución desde el motor base hasta **`inkling-2-mini-deep` v3 (CUDA `top-k logprobs` + Meta AI DeepConf + Verificador)**.
 
 ---

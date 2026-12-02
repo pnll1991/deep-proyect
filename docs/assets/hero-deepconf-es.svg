@@ -1,0 +1,134 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1040 480" width="1040" height="480" role="img" aria-label="Escalado de Inteligencia Test-Time y Ahorro DeepConf (Inkling 2 Mini · RTX 3090)">
+  <defs>
+    <linearGradient id="bgGrad" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#0b1120"/>
+      <stop offset="100%" stop-color="#0f172a"/>
+    </linearGradient>
+  </defs>
+  <style>
+    text { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Inter, Roboto, Helvetica, Arial, sans-serif; }
+  </style>
+
+  <!-- Outer frame -->
+  <rect x="0" y="0" width="1040" height="480" rx="16" fill="url(#bgGrad)" stroke="#1e293b" stroke-width="1.5"/>
+
+  <!-- Header -->
+  <text x="32" y="40" fill="#f8fafc" font-size="19" font-weight="800">Escalado de Inteligencia Test-Time y Ahorro DeepConf (Inkling 2 Mini · RTX 3090)</text>
+  <text x="32" y="62" fill="#94a3b8" font-size="12.5">MMLU-Pro pareado exacto (NVFP4 + KV FP8) · Kernel CUDA nativo top-5 logprobs (~25 µs, 0.0 KL)</text>
+
+  <!-- Left Card -->
+  <rect x="28" y="82" width="454" height="372" rx="12" fill="#111827" stroke="#1f2937" stroke-width="1.2"/>
+  <text x="52" y="112" fill="#94a3b8" font-size="11.5" font-weight="700" letter-spacing="0.06em">1. PROGRESIÓN EN MMLU-PRO (N = 70 PAREADO)</text>
+  <line x1="52" y1="124" x2="456" y2="124" stroke="#1f2937" stroke-width="1"/>
+  
+        <text x="52" y="165" fill="#e2e8f0" font-size="12.5" font-weight="600">Greedy (temp=0, 1 pase)</text>
+        <text x="456" y="165" fill="#94a3b8" font-size="11.5" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" text-anchor="end">52/70</text>
+        <rect x="52" y="172" width="404" height="18" rx="5" fill="#1e293b"/>
+        <rect x="52" y="172" width="130" height="18" rx="5" fill="#475569"/>
+        <text x="190" y="185" fill="#f8fafc" font-size="12.5" font-weight="700">74.3%</text>
+        
+        
+        <text x="52" y="223" fill="#e2e8f0" font-size="12.5" font-weight="600">Sampling oficial (temp=1.0)</text>
+        <text x="456" y="223" fill="#94a3b8" font-size="11.5" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" text-anchor="end">~53.4/70</text>
+        <rect x="52" y="230" width="404" height="18" rx="5" fill="#1e293b"/>
+        <rect x="52" y="230" width="159" height="18" rx="5" fill="#64748b"/>
+        <text x="219" y="243" fill="#f8fafc" font-size="12.5" font-weight="700">76.3%</text>
+        <rect x="289" y="229" width="62" height="19" rx="9.5" fill="#64748b" fill-opacity="0.18"/><text x="320" y="242" fill="#64748b" font-size="11" font-weight="700" text-anchor="middle">+2.0 pts</text>
+        
+        <text x="52" y="281" fill="#e2e8f0" font-size="12.5" font-weight="600">Best-of-3 Voto Mayoría</text>
+        <text x="456" y="281" fill="#94a3b8" font-size="11.5" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" text-anchor="end">55/70</text>
+        <rect x="52" y="288" width="404" height="18" rx="5" fill="#1e293b"/>
+        <rect x="52" y="288" width="191" height="18" rx="5" fill="#3b82f6"/>
+        <text x="251" y="301" fill="#f8fafc" font-size="12.5" font-weight="700">78.6%</text>
+        <rect x="321" y="287" width="62" height="19" rx="9.5" fill="#3b82f6" fill-opacity="0.18"/><text x="352" y="300" fill="#3b82f6" font-size="11" font-weight="700" text-anchor="middle">+4.3 pts</text>
+        
+        <text x="52" y="339" fill="#e2e8f0" font-size="12.5" font-weight="600">inkling-2-mini-deep (Best-of-3 + Verif.)</text>
+        <text x="456" y="339" fill="#94a3b8" font-size="11.5" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" text-anchor="end">57/70</text>
+        <rect x="52" y="346" width="404" height="18" rx="5" fill="#1e293b"/>
+        <rect x="52" y="346" width="231" height="18" rx="5" fill="#8b5cf6"/>
+        <text x="291" y="359" fill="#f8fafc" font-size="12.5" font-weight="700">81.4%</text>
+        <rect x="361" y="345" width="62" height="19" rx="9.5" fill="#8b5cf6" fill-opacity="0.18"/><text x="392" y="358" fill="#8b5cf6" font-size="11" font-weight="700" text-anchor="middle">+7.1 pts</text>
+        
+        <text x="52" y="397" fill="#e2e8f0" font-size="12.5" font-weight="600">deep + Python REPL (proyectado)</text>
+        <text x="456" y="397" fill="#94a3b8" font-size="11.5" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" text-anchor="end">59/70</text>
+        <rect x="52" y="404" width="404" height="18" rx="5" fill="#1e293b"/>
+        <rect x="52" y="404" width="271" height="18" rx="5" fill="#10b981"/>
+        <text x="331" y="417" fill="#f8fafc" font-size="12.5" font-weight="700">84.3%</text>
+        <rect x="401" y="403" width="62" height="19" rx="9.5" fill="#10b981" fill-opacity="0.18"/><text x="432" y="416" fill="#10b981" font-size="11" font-weight="700" text-anchor="middle">+10.0 pts</text>
+        
+  <text x="52" y="438" fill="#64748b" font-size="10.8">83% unánimes 3/3 (0 costo Verif.) · KV FP8 = KV FP16 (0.0 pts pérdida)</text>
+
+  <!-- Right Card -->
+  <rect x="500" y="82" width="512" height="372" rx="12" fill="#111827" stroke="#1f2937" stroke-width="1.2"/>
+  <text x="522" y="112" fill="#94a3b8" font-size="11.5" font-weight="700" letter-spacing="0.06em">2. v1 CIEGO vs v3 CUDA + DEEPCONF (SPLITS DIFÍCILES)</text>
+  <line x1="522" y1="124" x2="990" y2="124" stroke="#1f2937" stroke-width="1"/>
+
+  <!-- 3 KPI mini-cards -->
+  <rect x="522" y="136" width="148" height="64" rx="8" fill="#0b1324" stroke="#1e293b"/>
+  <text x="534" y="153" fill="#94a3b8" font-size="9.5" font-weight="700" letter-spacing="0.05em">ACIERTOS EN SPLITS</text>
+  <text x="534" y="176" fill="#10b981" font-size="20" font-weight="800">5/5 <tspan fill="#64748b" font-size="12" font-weight="600">vs 4/5</tspan></text>
+  <text x="534" y="192" fill="#64748b" font-size="10">Rescató health:16</text>
+
+  <rect x="682" y="136" width="148" height="64" rx="8" fill="#0b1324" stroke="#1e293b"/>
+  <text x="694" y="153" fill="#94a3b8" font-size="9.5" font-weight="700" letter-spacing="0.05em">TOKENS TOTALES</text>
+  <text x="694" y="176" fill="#06b6d4" font-size="20" font-weight="800">-33.5%</text>
+  <text x="694" y="192" fill="#64748b" font-size="10">43,175 vs 64,959 tok</text>
+
+  <rect x="842" y="136" width="150" height="64" rx="8" fill="#0b1324" stroke="#1e293b"/>
+  <text x="854" y="153" fill="#94a3b8" font-size="9.5" font-weight="700" letter-spacing="0.05em">VELOCIDAD SPEC + LP</text>
+  <text x="854" y="176" fill="#f8fafc" font-size="20" font-weight="800">159 <tspan fill="#94a3b8" font-size="12" font-weight="600">tok/s</tspan></text>
+  <text x="854" y="192" fill="#64748b" font-size="10">0% overhead en modo normal</text>
+
+  <!-- Legend -->
+  <rect x="632" y="212" width="10" height="8" rx="2" fill="#64748b" fill-opacity="0.75"/>
+  <text x="647" y="220" fill="#94a3b8" font-size="11">v1 Best-of-3</text>
+  <rect x="742" y="212" width="10" height="8" rx="2" fill="#06b6d4"/>
+  <text x="757" y="220" fill="#e2e8f0" font-size="11" font-weight="600">v3 CUDA + DeepConf</text>
+
+  
+        <text x="522" y="247" fill="#cbd5e1" font-size="12" font-family="ui-monospace, SFMono-Regular, Menlo, monospace">physics:0</text>
+        <rect x="632" y="234" width="238" height="9" rx="3" fill="#1e293b"/>
+        <rect x="632" y="234" width="115" height="9" rx="3" fill="#64748b" fill-opacity="0.75"/>
+        <rect x="632" y="246" width="238" height="9" rx="3" fill="#1e293b"/>
+        <rect x="632" y="246" width="100" height="9" rx="3" fill="#06b6d4"/>
+        <text x="924" y="248" fill="#34d399" font-size="11.5" font-weight="700" text-anchor="end">-13.2%</text>
+        <rect x="930" y="236" width="34" height="17" rx="8.5" fill="#10b981" fill-opacity="0.16"/>
+        <text x="947.0" y="248" fill="#10b981" font-size="10" font-weight="700" text-anchor="middle">OK</text>
+        
+        <text x="522" y="288" fill="#cbd5e1" font-size="12" font-family="ui-monospace, SFMono-Regular, Menlo, monospace">philosophy:16</text>
+        <rect x="632" y="275" width="238" height="9" rx="3" fill="#1e293b"/>
+        <rect x="632" y="275" width="83" height="9" rx="3" fill="#64748b" fill-opacity="0.75"/>
+        <rect x="632" y="287" width="238" height="9" rx="3" fill="#1e293b"/>
+        <rect x="632" y="287" width="83" height="9" rx="3" fill="#06b6d4"/>
+        <text x="924" y="289" fill="#34d399" font-size="11.5" font-weight="700" text-anchor="end">-0.6%</text>
+        <rect x="930" y="277" width="34" height="17" rx="8.5" fill="#10b981" fill-opacity="0.16"/>
+        <text x="947.0" y="289" fill="#10b981" font-size="10" font-weight="700" text-anchor="middle">OK</text>
+        
+        <text x="522" y="329" fill="#cbd5e1" font-size="12" font-family="ui-monospace, SFMono-Regular, Menlo, monospace">law:16</text>
+        <rect x="632" y="316" width="238" height="9" rx="3" fill="#1e293b"/>
+        <rect x="632" y="316" width="130" height="9" rx="3" fill="#64748b" fill-opacity="0.75"/>
+        <rect x="632" y="328" width="238" height="9" rx="3" fill="#1e293b"/>
+        <rect x="632" y="328" width="124" height="9" rx="3" fill="#06b6d4"/>
+        <text x="924" y="330" fill="#34d399" font-size="11.5" font-weight="700" text-anchor="end">-4.4%</text>
+        <rect x="930" y="318" width="34" height="17" rx="8.5" fill="#10b981" fill-opacity="0.16"/>
+        <text x="947.0" y="330" fill="#10b981" font-size="10" font-weight="700" text-anchor="middle">OK</text>
+        
+        <text x="522" y="370" fill="#cbd5e1" font-size="12" font-family="ui-monospace, SFMono-Regular, Menlo, monospace">health:16</text>
+        <rect x="632" y="357" width="238" height="9" rx="3" fill="#1e293b"/>
+        <rect x="632" y="357" width="116" height="9" rx="3" fill="#64748b" fill-opacity="0.75"/>
+        <rect x="632" y="369" width="238" height="9" rx="3" fill="#1e293b"/>
+        <rect x="632" y="369" width="38" height="9" rx="3" fill="#06b6d4"/>
+        <text x="924" y="371" fill="#34d399" font-size="11.5" font-weight="700" text-anchor="end">-66.5%</text>
+        <rect x="930" y="359" width="74" height="17" rx="8.5" fill="#10b981" fill-opacity="0.16"/>
+        <text x="967.0" y="371" fill="#34d399" font-size="10" font-weight="700" text-anchor="middle">v1 NO→OK</text>
+        
+        <text x="522" y="411" fill="#cbd5e1" font-size="12" font-family="ui-monospace, SFMono-Regular, Menlo, monospace">economics:16</text>
+        <rect x="632" y="398" width="238" height="9" rx="3" fill="#1e293b"/>
+        <rect x="632" y="398" width="235" height="9" rx="3" fill="#64748b" fill-opacity="0.75"/>
+        <rect x="632" y="410" width="238" height="9" rx="3" fill="#1e293b"/>
+        <rect x="632" y="410" width="105" height="9" rx="3" fill="#06b6d4"/>
+        <text x="924" y="412" fill="#34d399" font-size="11.5" font-weight="700" text-anchor="end">-55.1%</text>
+        <rect x="930" y="400" width="34" height="17" rx="8.5" fill="#10b981" fill-opacity="0.16"/>
+        <text x="947.0" y="412" fill="#10b981" font-size="10" font-weight="700" text-anchor="middle">OK</text>
+        
+</svg>
