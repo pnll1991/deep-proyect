@@ -6473,8 +6473,8 @@ int main(int argc, char** argv) {
             return true;
         };
 
-        std::printf("INFO engine=ik2 engine_kind=ik2 model=Inkling-2 kv=%s ctx=%d gpus=%d resident=%d parallel=%d\n",
-                    g_kv_fp8 ? "fp8" : "f16", ctx, n_gpu, g_fast ? 1 : 0, g_parallel);
+        std::printf("INFO engine=ik2 engine_kind=ik2 model=Inkling-2 kv=%s ctx=%d gpus=%d resident=%d parallel=%d logprobs=%d\n",
+                    g_kv_fp8 ? "fp8" : "f16", ctx, n_gpu, g_fast ? 1 : 0, g_parallel, strata::ds4::kTopLogprobs);
         for (int s = 0; s < g_parallel; ++s) reset_slot(s);
         CU(cudaStreamSynchronize(g_s));
         std::printf("READY %d stop multi=%d\n", ctx, g_parallel);
@@ -6521,7 +6521,7 @@ int main(int argc, char** argv) {
         struct Req {
             int rid = -1;
             int slot = -1;
-            int max_new = 0, top_k = 0, pen_last_n = 64;
+            int max_new = 0, top_k = 0, pen_last_n = 64, lp_k = -1;
             double temp = 0, top_p = 1, min_p = 0;
             double pen_rep = 1.0, pen_freq = 0.0, pen_pres = 0.0;
             long long seed = -1;
@@ -6536,6 +6536,8 @@ int main(int argc, char** argv) {
             int n_out = 0;
             int draft_acc = 0, draft_off = 0;
             int pending_tok = -1;
+            bool has_pending_lp = false;
+            strata::ds4::LogprobRow pending_lp;
             bool emitted = false;
             bool done = false;
             double t0 = 0, t1 = 0;
@@ -6567,6 +6569,22 @@ int main(int argc, char** argv) {
             const auto dist = sample_dist(cd, sc);
             return sample_from(dist, r.rng);
         };
+        auto compute_host_lp_r = [&](const float* row, int t_id, Req& r) -> strata::ds4::LogprobRow {
+            strata::ds4::LogprobRow out;
+            const SampleCfg sc = r.sc();
+            const int32_t* hp = nullptr;
+            int hn = 0;
+            if (sc.has_penalties() && r.slot >= 0 && !slots[r.slot].hist.empty()) {
+                const auto& h = slots[r.slot].hist;
+                const size_t win = sc.pen_last_n < 0 ? h.size() : std::min<size_t>(h.size(), (size_t) sc.pen_last_n);
+                hp = reinterpret_cast<const int32_t*>(h.data() + (h.size() - win));
+                hn = (int) win;
+            }
+            strata::ds4::logprob_row_host(row, c.n_vocab, hp, hn, (float) sc.pen_rep,
+                                          (float) sc.pen_freq, (float) sc.pen_pres, t_id, r.lp_k, out);
+            return out;
+        };
+
         auto pick_row = [&](const float* row, Req& r) -> int {
             const SampleCfg sc = r.sc();
             const float* rp = row;
@@ -6636,6 +6654,7 @@ int main(int argc, char** argv) {
                 else if (k == "penalty_last_n") rq->pen_last_n = std::atoi(v.c_str());
                 else if (k == "seed") rq->seed = std::atoll(v.c_str());
                 else if (k == "rid") rq->rid = std::atoi(v.c_str());
+                else if (k == "logprobs") rq->lp_k = std::clamp(std::atoi(v.c_str()), 0, strata::ds4::kTopLogprobs);
             }
             rq->emb_path = emb_path;
             rq->ids = parse_ints(ids_s);
@@ -6927,6 +6946,10 @@ int main(int argc, char** argv) {
                             finish_req(r, "length");
                         } else {
                             r.pending_tok = pick_row(lo.data(), r);
+                            if (r.lp_k >= 0) {
+                                r.pending_lp = compute_host_lp_r(lo.data(), r.pending_tok, r);
+                                r.has_pending_lp = true;
+                            }
                             r.emitted = false;
                         }
                     }
@@ -6945,6 +6968,10 @@ int main(int argc, char** argv) {
                         continue;
                     }
                     std::printf("T %d %d\n", r.rid, r.pending_tok);
+                    if (r.lp_k >= 0 && r.has_pending_lp) {
+                        std::printf("%s\n", strata::ds4::lp_line(r.rid, r.pending_lp).c_str());
+                        r.has_pending_lp = false;
+                    }
                     flushed = true;
                     ++r.n_out;
                     r.emitted = true;
@@ -6993,8 +7020,10 @@ int main(int argc, char** argv) {
                     if (B >= 2) {
                         SampleCfg sc = r.sc();
                         std::vector<int> next;
+                        std::vector<strata::ds4::LogprobRow> spec_lps;
                         const double ts = now();
-                        spec_step(M, drafter, r.pending_tok, P, B, sc, eos_ids, next, sl);
+                        spec_step(M, drafter, r.pending_tok, P, B, sc, eos_ids, next, sl,
+                                  r.lp_k, r.lp_k >= 0 ? &spec_lps : nullptr);
                         const int acc = (int) next.size() - 1;
                         sctl.took_spec(B, acc, now() - ts, P);
                         r.draft_acc += acc;
@@ -7002,12 +7031,18 @@ int main(int argc, char** argv) {
                         slots[sl].hist.push_back(r.pending_tok);
                         for (size_t j = 0; j + 1 < next.size(); ++j) {
                             std::printf("T %d %d\n", r.rid, next[j]);
+                            if (r.lp_k >= 0 && j < spec_lps.size())
+                                std::printf("%s\n", strata::ds4::lp_line(r.rid, spec_lps[j]).c_str());
                             slots[sl].hist.push_back(next[j]);
                             ++r.n_out;
                         }
                         if (next.size() > 1) std::fflush(stdout);
                         draft_pos = (int) slots[sl].hist.size();
                         r.pending_tok = next.back();
+                        if (r.lp_k >= 0 && !spec_lps.empty()) {
+                            r.pending_lp = spec_lps.back();
+                            r.has_pending_lp = true;
+                        }
                         r.emitted = false;
                     } else {
                         const double ts = now();
@@ -7036,6 +7071,17 @@ int main(int argc, char** argv) {
                             r.pending_tok = pick_top_r(cd, r);
                         } else {
                             r.pending_tok = pick_row(lo.data(), r);
+                        }
+                        if (r.lp_k >= 0) {
+                            if (has_pen || !g_fast || !lo.empty()) {
+                                r.pending_lp = compute_host_lp_r(lo.data(), r.pending_tok, r);
+                            } else {
+                                Work& Wlp = dev_work(0);
+                                if (om == OutMode::kArgmax) k::softcap(Wlp.logits, (size_t) c.n_rows, c.logit_cap, g_s);
+                                ik2_compute_logprobs_gpu(Wlp.logits, c.n_rows, c.n_vocab, 1, &r.pending_tok, r.lp_k,
+                                                         &r.pending_lp, g_s);
+                            }
+                            r.has_pending_lp = true;
                         }
                         r.emitted = false;
                     }
@@ -7121,6 +7167,8 @@ int main(int argc, char** argv) {
                         std::vector<float> lo;
                         std::vector<int> ag;
                         fast_slots(M, toks.data(), poss.data(), sids.data(), B, om, lo, &ag);
+                        int max_gpu_lp_k = -1;
+                        std::vector<int> batch_toks(B, 0);
                         for (int b = 0; b < B; ++b) {
                             Req& r = *dec_ok[b];
                             slots[r.slot].hist.push_back(r.pending_tok);
@@ -7141,7 +7189,31 @@ int main(int argc, char** argv) {
                             } else {
                                 r.pending_tok = pick_row(lo.data() + (size_t) b * c.n_vocab, r);
                             }
+                            batch_toks[b] = r.pending_tok;
+                            if (r.lp_k >= 0) {
+                                if (r.sc().has_penalties()) {
+                                    r.pending_lp = compute_host_lp_r(lo.data() + (size_t) b * c.n_vocab, r.pending_tok, r);
+                                    r.has_pending_lp = true;
+                                } else if (r.lp_k > max_gpu_lp_k) {
+                                    max_gpu_lp_k = r.lp_k;
+                                }
+                            }
                             r.emitted = false;
+                        }
+                        if (max_gpu_lp_k >= 0) {
+                            Work& Wlp = dev_work(0);
+                            if (om == OutMode::kArgmax) k::softcap(Wlp.logits, (size_t) B * c.n_rows, c.logit_cap, g_s);
+                            std::vector<strata::ds4::LogprobRow> batch_lps((size_t) B);
+                            ik2_compute_logprobs_gpu(Wlp.logits, c.n_rows, c.n_vocab, B, batch_toks.data(),
+                                                     max_gpu_lp_k, batch_lps.data(), g_s);
+                            for (int b = 0; b < B; ++b) {
+                                Req& r = *dec_ok[b];
+                                if (r.lp_k >= 0 && !r.sc().has_penalties()) {
+                                    if (batch_lps[b].n > r.lp_k) batch_lps[b].n = r.lp_k;
+                                    r.pending_lp = std::move(batch_lps[b]);
+                                    r.has_pending_lp = true;
+                                }
+                            }
                         }
                         }
                     } else {
@@ -7153,6 +7225,10 @@ int main(int argc, char** argv) {
                             forward(M, &toks[b], 1, poss[b], false, om, std::string(), lo, &ag, t_exp, sids[b]);
                             slots[r.slot].hist.push_back(r.pending_tok);
                             r.pending_tok = r.temp <= 0 ? ag[0] : pick_row(lo.data(), r);
+                            if (r.lp_k >= 0 && !lo.empty()) {
+                                r.pending_lp = compute_host_lp_r(lo.data(), r.pending_tok, r);
+                                r.has_pending_lp = true;
+                            }
                             r.emitted = false;
                         }
                     }

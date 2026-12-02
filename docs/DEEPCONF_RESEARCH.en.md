@@ -70,3 +70,17 @@ In [`best_of_5_70q_summary.json`](../benchmarks/deepconf/results/best_of_5_70q_s
 | `health:16` | `A` | **FAIL** | `11,084` | **OK (`A`)** | `3,712` | **−66.5%** |
 | `economics:16` | `E` | OK | `22,450` | **OK (`E`)** | `10,083` | **−55.1%** |
 | **TOTAL (5 splits)** | — | **`4 / 5` (80%)** | **`64,959`** | **`5 / 5` (100%)** | **`43,175`** | **−33.5%** |
+
+---
+
+## 4. v4 & v5 Evolution: Lossless `temp > 0` Speculative Sampling, `--parallel 3`, and Sandboxed `run_python`
+
+1. **Lossless Speculative Sampling at `temp > 0` (`src/ik2/ik2_kernels.cu`, `ik2_draft.cu`, `ik2_main.cu`):**
+   - `gemv_q8_softcap_logits` (`REG:40, STACK:0, LOCAL:0`, 0 extra VRAM) computes softcapped draft logits in-place in `d->base` and extracts top-64 candidates (`cand_topk`) for exact Leviathan et al. acceptance `min(1, p(d)/q(d))` + residual `norm(max(0, p - q))`.
+   - On RTX 3090: `temp=1.0` jumped from `131.03 → 154.03 tok/s` (**+17.6%**, acceptance `44.8% → 49.3%`) while `temp=0.0` stays bit-exact (`0.0 KL`).
+2. **Native `<think>` Budget-Forcing + KV-Prefix Verifier + High-Conf `2/2` Early Exit (`serve/deep_loop.py` v4/v5):**
+   - Closing Inkling-2's native `<|end_message|><|message_model|><|content_text|>` at 75% budget eliminated 100% of empty 8K truncations (`6/18 → 0/18` in [`v4_deepconf_ab_6q.json`](../benchmarks/deepconf/results/v4_deepconf_ab_6q.json)), rescuing `business:16` (`None → F OK`, `−43.2%` tokens) and `law:4` (`G → E OK`).
+   - `build_verifier_messages` preserves `messages` verbatim for 100% hot KV prefix reuse and includes compact `Reasoning excerpt`s.
+3. **Multi-Slot `--parallel 3` + `logprobs` in `serve_multi` + Hardened `run_python` Sandbox (`serve/py_sandbox.py`):**
+   - `131K` context + `--parallel 3` + drafter fit 100% resident in `22,974 / 24,576 MiB` VRAM (`1,196 MiB` free).
+   - In [`v5_deepconf_ab_8q.json`](../benchmarks/deepconf/results/v5_deepconf_ab_8q.json), end-to-end `-deep` throughput climbed from `129.3 → 167.4 tok/s` (**+29.5%**, peak `185–205 tok/s` across 3 slots with per-slot `STOP <rid>`), while `run_python` runs inside `bwrap --unshare-all --clearenv` with zero network, no `/home`, no `/etc/passwd`, and strict CPU/RAM/NPROC `rlimit`s.

@@ -24,25 +24,28 @@ def _mk_lp_entries(n: int, avg_top_lp: float, k: int = 5) -> list[dict]:
 
 
 class FakeService:
-    def __init__(self, scripted_runs, engine_logprobs: int | None = None):
+    def __init__(self, scripted_runs, engine_logprobs: int | None = None, engine_multi: int = 0):
         self.scripted = list(scripted_runs)
         self.calls = []
         self.prepare_calls = []
         self.aborted_passes = []
-        if engine_logprobs is not None:
-            self.engine = SimpleNamespace(info={"logprobs": engine_logprobs})
+        self._lock = threading.Lock()
+        if engine_logprobs is not None or engine_multi:
+            info = {"logprobs": engine_logprobs} if engine_logprobs is not None else {}
+            self.engine = SimpleNamespace(info=info, multi=engine_multi)
 
     def _loop_guard_on(self, req):
         return True
 
     def prepare(self, messages, tools, kw, max_new, guard=True):
-        self.prepare_calls.append({"messages": messages, "tools": tools, "max_new": max_new})
+        self.prepare_calls.append({"messages": [dict(m) for m in messages], "tools": tools, "max_new": max_new})
         return [1, 2, 3], True, max_new
 
     def run(self, ids, thinking, tools, max_new, sampling, cancel):
-        idx = len(self.calls)
-        self.calls.append({"ids": ids, "tools": tools, "sampling": dict(sampling or {})})
-        step = self.scripted[idx]
+        with self._lock:
+            idx = len(self.calls)
+            self.calls.append({"ids": ids, "tools": tools, "sampling": dict(sampling or {})})
+            step = self.scripted[idx]
         emitted_tokens = 0
         # Optional multi-chunk stream for testing online early abort mid-generation
         if "chunks" in step:
@@ -307,6 +310,43 @@ class DeepLoopTests(unittest.TestCase):
                                 {"model": "inkling-2-mini-deep"}, threading.Event()))
         self.assertEqual(svc.calls[0]["sampling"].get("_req_think_budget"), 6144)
         self.assertEqual(svc.calls[3]["sampling"].get("_req_think_budget"), 6144)
+
+    def test_parallel_multi_slot_runs_all_three_and_aggregates(self):
+        svc = FakeService([
+            {"reasoning": "p0", "reasoning_lp": _mk_lp_entries(16, -5.0), "content": "the answer is (C)", "tokens": 20},
+            {"reasoning": "p1", "reasoning_lp": _mk_lp_entries(16, -5.2), "content": "the answer is (C)", "tokens": 22},
+            {"reasoning": "p2", "reasoning_lp": _mk_lp_entries(16, -4.9), "content": "the answer is (C)", "tokens": 18},
+        ], engine_logprobs=20, engine_multi=3)
+        req = {"model": "inkling-2-mini-deep", "deep_loop": {"window": 8, "early_exit_conf": 0.0}}
+        out = list(deep_loop.run_deep(svc, [{"role": "user", "content": "Q"}], None, {}, [1, 2], True, 1024, req, threading.Event()))
+        self.assertEqual(len(svc.calls), 3)
+        contents = "".join(x.text for k, x in out if k == "event" and x.kind == "content")
+        self.assertIn("(C)", contents)
+        done = [x for k, x in out if k == "done"][0]
+        self.assertEqual(done["completion_tokens"], 60)
+
+    def test_transparent_run_python_sandbox_in_deep_loop(self):
+        py_call = FakeToolCall("py_1", "run_python", {"code": "17 * 23"})
+        svc = FakeService([
+            # Pass 0: calls run_python -> receives 391 -> outputs final answer
+            {"tool_calls": [py_call], "tokens": 15},
+            {"content": "Verified: 391. the answer is (A)", "tokens": 12},
+            # Pass 1: answers directly
+            {"content": "the answer is (A)", "tokens": 10},
+            # Pass 2: answers directly
+            {"content": "the answer is (A)", "tokens": 10},
+        ])
+        req = {"model": "inkling-2-mini-deep", "deep_loop": {"python_tool": True, "max_python_rounds": 1}}
+        out = list(deep_loop.run_deep(svc, [{"role": "user", "content": "17*23?"}], None, {}, [1], True, 1024, req, threading.Event()))
+        # Tool result "391" must have been injected into prepare() for round 2!
+        tool_msgs = [m for pc in svc.prepare_calls for m in pc["messages"] if m.get("role") == "tool"]
+        self.assertEqual(len(tool_msgs), 1)
+        self.assertEqual(tool_msgs[0]["content"], "391")
+        # External client receives ONLY the clean final answer, ZERO leaked run_python tool_call events!
+        emitted_tools = [x for k, x in out if k == "event" and x.kind == "tool_call"]
+        self.assertEqual(emitted_tools, [])
+        contents = "".join(x.text for k, x in out if k == "event" and x.kind == "content")
+        self.assertIn("the answer is (A)", contents)
 
 
 if __name__ == "__main__":

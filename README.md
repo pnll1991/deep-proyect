@@ -74,6 +74,12 @@ By equipping `maya-ik2` with exact GPU `logprobs` and integrating **DeepConf** (
 
 > On extreme long-reasoning items (`biology:12`, `business:16`), v3 also cut generated tokens by **−35.6%** (`24,214 → 15,594`) and **−25.0%** (`32,768 → 24,576`). Read the full research monograph in [`docs/DEEPCONF_RESEARCH.en.md`](docs/DEEPCONF_RESEARCH.en.md) ([Español](docs/DEEPCONF_RESEARCH.md)).
 
+### 3. v4 & v5 Upgrades: Lossless `temp > 0` Speculative Sampling, `--parallel 3` Multi-Slot `logprobs`, Budget-Forcing & Sandboxed `run_python`
+
+- **CUDA Lossless Speculative Sampling (`temp > 0`):** replaced argmax point-mass acceptance (`q=1`) in `spec_step` with exact Leviathan et al. (2023) rejection sampling (`min(1, p(d)/q(d))` + normalized residual `max(0, p - q)`) via in-place `gemv_q8_softcap_logits` (`REG:40, STACK:0, LOCAL:0`, 0 extra VRAM). Measured on RTX 3090: `temp=1.0` jumped **`131.0 → 154.0 tok/s` (+17.6%, acceptance `44.8% → 49.3%`)**, while `temp=0.0` remains **100% bit-exact (`0.0 KL`)**.
+- **Native Inkling-2 `<think>` Budget-Forcing + KV-Prefix Verifier + High-Conf `2/2` Early Exit:** closing Inkling-2's native `<|end_message|><|message_model|><|content_text|>` at 75% budget eliminated **100% of empty 8K truncations** (`6/18 → 0/18` passes) and rescued `business:16` (`None → F OK`, −43.2% tokens) and `law:4` (`G → E OK`) in [`v4_deepconf_ab_6q.json`](benchmarks/deepconf/results/v4_deepconf_ab_6q.json).
+- **v5 `--parallel 3` Multi-Slot Batched `logprobs` + Hardened `run_python` Sandbox (`serve/py_sandbox.py`):** wired batched GPU `logprobs` (`LP <rid>`) into `serve_multi` (`131K` ctx + `--parallel 3` + drafter in `22.97 / 24.58 GiB` VRAM, `1.20 GiB` free), lifting `-deep` aggregate throughput from `129.3 → 167.4 tok/s` end-to-end (**+29.5%**, peak `185–205 tok/s` across 3 slots, solo path preserves full lossless speculative decoding) with rootless `bwrap --unshare-all` Python verification ([`v5_deepconf_ab_8q.json`](benchmarks/deepconf/results/v5_deepconf_ab_8q.json)).
+
 ---
 
 ## Two-Layer Architecture

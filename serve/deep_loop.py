@@ -39,6 +39,7 @@ import time
 from typing import Any, Iterator
 
 from serve.frontend import Event
+from serve import py_sandbox
 
 DEEP_SUFFIX = "-deep"
 DEFAULT_N = 3
@@ -50,6 +51,7 @@ DEFAULT_VERIFIER_TEMP = 0.3
 DEFAULT_MAX_SNIPPET_CHARS = 2400
 DEFAULT_MAX_REASONING_CHARS = 800
 DEFAULT_THINK_BUDGET_RATIO = 0.75
+DEFAULT_MAX_PYTHON_ROUNDS = 2
 HEARTBEAT_S = 2.0
 
 # DeepConf defaults (calibrated empirically on Inkling-2-Mini softcap=30, vocab=200K)
@@ -57,7 +59,7 @@ DEEPCONF_TOP_K = 5
 DEEPCONF_WINDOW = 128
 DEEPCONF_WARMUP = 512
 DEEPCONF_ABORT_RATIO = 0.78
-DEEPCONF_EARLY_EXIT_CONF = 4.0
+DEEPCONF_EARLY_EXIT_CONF = 3.85
 DEEPCONF_LP_FLOOR = -20.0
 DEEPCONF_MIN_WEIGHT = 0.05
 
@@ -109,6 +111,12 @@ def _engine_logprobs_cap(svc: Any) -> int:
     return cap if isinstance(cap, int) and cap > 0 else 0
 
 
+def _engine_multi(svc: Any) -> int:
+    eng = getattr(svc, "engine", None)
+    m = getattr(eng, "multi", 0) if eng is not None else 0
+    return int(m) if isinstance(m, int) and m > 0 else 0
+
+
 def deep_options(req: dict) -> dict[str, Any]:
     """Resolve effective deep-loop + DeepConf parameters from a request."""
     raw = req.get("deep_loop") if isinstance(req.get("deep_loop"), dict) else {}
@@ -147,6 +155,9 @@ def deep_options(req: dict) -> dict[str, Any]:
     abort_warmup = max(window, min(4096, int(raw.get("abort_warmup", DEEPCONF_WARMUP))))
     abort_ratio = max(0.0, min(0.95, float(raw.get("abort_ratio", DEEPCONF_ABORT_RATIO))))
     early_exit_conf = max(0.0, float(raw.get("early_exit_conf", DEEPCONF_EARLY_EXIT_CONF)))
+    parallel = bool(raw.get("parallel", True))
+    python_tool = raw.get("python_tool") if "python_tool" in raw else None
+    max_python_rounds = max(0, min(4, int(raw.get("max_python_rounds", DEFAULT_MAX_PYTHON_ROUNDS))))
     return {
         "n": n,
         "temperature": temp,
@@ -162,6 +173,9 @@ def deep_options(req: dict) -> dict[str, Any]:
         "abort_warmup": abort_warmup,
         "abort_ratio": abort_ratio,
         "early_exit_conf": early_exit_conf,
+        "parallel": parallel,
+        "python_tool": python_tool,
+        "max_python_rounds": max_python_rounds,
     }
 
 
@@ -498,13 +512,16 @@ def _collect_run(
     *,
     conf_window: int = DEEPCONF_WINDOW,
     abort_threshold: float | None = None,
+    abort_threshold_fn: Any = None,
     abort_warmup: int = DEEPCONF_WARMUP,
     keep_logprobs: bool = False,
+    pass_cancel: _LinkedEvent | None = None,
 ) -> Iterator[tuple[str, Any]]:
     """Run one engine pass with live DeepConf confidence tracking & optional online early abort."""
     cand = Candidate(index=cand_index, prompt_tokens=len(ids))
     tracker = ConfidenceTracker(window=conf_window)
-    pass_cancel = _LinkedEvent(cancel)
+    if pass_cancel is None:
+        pass_cancel = _LinkedEvent(cancel)
     last_ping = time.monotonic()
     text_parts, reason_parts = [], []
     done = None
@@ -532,17 +549,18 @@ def _collect_run(
 
             if ev.logprobs:
                 cur_g = tracker.update(ev.logprobs)
+                thresh = abort_threshold_fn() if abort_threshold_fn is not None else abort_threshold
                 if (
-                    abort_threshold is not None
+                    thresh is not None
                     and not cand.aborted
                     and not pass_cancel.is_set()
                     and cur_g is not None
                     and tracker.n_tokens >= abort_warmup
                     and (not text_parts or tracker.n_tokens >= abort_warmup * 2)
-                    and cur_g < abort_threshold
+                    and cur_g < thresh
                 ):
                     cand.aborted = True
-                    cand.abort_reason = f"low_conf({cur_g:.2f}<{abort_threshold:.2f}@{tracker.n_tokens})"
+                    cand.abort_reason = f"low_conf({cur_g:.2f}<{thresh:.2f}@{tracker.n_tokens})"
                     pass_cancel.set()
 
             if now - last_ping >= HEARTBEAT_S:
@@ -566,6 +584,119 @@ def _collect_run(
     yield "_cand", cand
 
 
+def _extract_python_code(tc: Any) -> str:
+    args = getattr(tc, "arguments", None)
+    if isinstance(args, str):
+        try:
+            args = json.loads(args)
+        except ValueError:
+            return args
+    if isinstance(args, dict):
+        return str(args.get("code") or "")
+    return ""
+
+
+def _collect_run_with_python(
+    svc,
+    messages,
+    kw,
+    ids,
+    thinking,
+    max_new,
+    sampling,
+    cancel,
+    cand_index: int,
+    *,
+    max_python_rounds: int = DEFAULT_MAX_PYTHON_ROUNDS,
+    conf_window: int = DEEPCONF_WINDOW,
+    abort_threshold: float | None = None,
+    abort_threshold_fn: Any = None,
+    abort_warmup: int = DEEPCONF_WARMUP,
+    keep_logprobs: bool = False,
+    pass_cancel: _LinkedEvent | None = None,
+) -> Iterator[tuple[str, Any]]:
+    """Run one candidate pass with transparent sandboxed `run_python` execution (up to `max_python_rounds`)."""
+    py_tools = [py_sandbox.RUN_PYTHON_TOOL]
+    cur_msgs = [dict(m) for m in messages]
+    cur_kw = {k: v for k, v in (kw or {}).items() if not k.startswith("_")}
+    cur_ids, cur_thinking, cur_max = svc.prepare(
+        cur_msgs, py_tools, cur_kw, max_new, guard=svc._loop_guard_on(sampling)
+    )
+    total_toks = 0
+    first_reused = 0
+    py_calls = 0
+    last_cand: Candidate | None = None
+
+    for rnd in range(max_python_rounds + 1):
+        round_tools = py_tools if rnd < max_python_rounds else None
+        if rnd > 0:
+            cur_kw = {k: v for k, v in (kw or {}).items() if not k.startswith("_")}
+            cur_ids, cur_thinking, cur_max = svc.prepare(
+                cur_msgs, round_tools, cur_kw, max_new, guard=svc._loop_guard_on(sampling)
+            )
+        round_sampling = dict(sampling)
+        round_sampling["_blocked"] = cur_kw.get("_blocked")
+        round_sampling["_think_resume"] = cur_kw.get("_think_resume")
+        round_sampling["_think_max"] = cur_kw.get("_think_max")
+
+        cand = None
+        for kind, payload in _collect_run(
+            svc,
+            cur_ids,
+            cur_thinking,
+            round_tools,
+            cur_max,
+            round_sampling,
+            cancel,
+            cand_index,
+            conf_window=conf_window,
+            abort_threshold=abort_threshold,
+            abort_threshold_fn=abort_threshold_fn,
+            abort_warmup=abort_warmup,
+            keep_logprobs=keep_logprobs,
+            pass_cancel=pass_cancel,
+        ):
+            if kind == "_cand":
+                cand = payload
+            else:
+                yield kind, payload
+        if cand is None:
+            break
+        total_toks += cand.completion_tokens
+        if rnd == 0:
+            first_reused = cand.reused
+        last_cand = cand
+        if cand.aborted or cancel.is_set() or (pass_cancel is not None and pass_cancel.is_set()):
+            break
+        py_tcs = [tc for tc in cand.tool_calls if getattr(tc, "name", "") == "run_python"]
+        if not py_tcs or rnd >= max_python_rounds:
+            break
+
+        # Execute each sandboxed run_python call and feed results back transparently.
+        asst_tcs = []
+        tool_msgs = []
+        for idx_tc, tc in enumerate(py_tcs[:3]):
+            py_calls += 1
+            code = _extract_python_code(tc)
+            result = py_sandbox.run_python_sandboxed(code)
+            tc_id = getattr(tc, "id", None) or f"py_{cand_index}_{rnd}_{idx_tc}"
+            asst_tcs.append({
+                "id": tc_id,
+                "type": "function",
+                "function": {"name": "run_python", "arguments": json.dumps({"code": code})},
+            })
+            tool_msgs.append({"role": "tool", "tool_call_id": tc_id, "name": "run_python", "content": result})
+        cur_msgs.append({"role": "assistant", "content": cand.content or "", "tool_calls": asst_tcs})
+        cur_msgs.extend(tool_msgs)
+
+    if last_cand is not None:
+        last_cand.completion_tokens = total_toks
+        last_cand.reused = first_reused
+        # Internal run_python calls are never leaked to the external client.
+        last_cand.tool_calls = [tc for tc in last_cand.tool_calls if getattr(tc, "name", "") != "run_python"]
+    yield "_cand", last_cand
+
+
 def _emit_candidate(cand: Candidate, client_lp_k: int | None = None) -> Iterator[tuple[str, Any]]:
     """Replay a collected Candidate as standard Service.run events (clean tool calls, no duplicate partials)."""
     if cand.reasoning:
@@ -586,8 +717,15 @@ def run_deep(svc, messages, tools, kw, ids, thinking, max_new, sampling, cancel)
 
     client_lp_k = _client_logprobs_k(sampling)
     engine_lp_cap = _engine_logprobs_cap(svc)
+    engine_multi = _engine_multi(svc)
     deepconf_on = bool(opts["confidence"] and engine_lp_cap >= 1)
     internal_top_k = min(engine_lp_cap, max(opts["top_logprobs"], client_lp_k or 0)) if deepconf_on else None
+    use_python = bool(
+        (opts["python_tool"] if opts["python_tool"] is not None else getattr(svc, "deep_python_tool", False))
+        and not tools
+        and opts["max_python_rounds"] > 0
+    )
+    use_parallel = bool(opts["parallel"] and engine_multi >= 2 and n >= 2)
 
     base_sampling = dict(sampling or {})
     base_sampling["temperature"] = opts["temperature"]
@@ -606,90 +744,207 @@ def run_deep(svc, messages, tools, kw, ids, thinking, max_new, sampling, cancel)
     early_conf_agree = False
     ref_conf: float | None = None
 
-    for i in range(n):
-        if cancel.is_set():
-            break
+    def _run_one_pass(i: int, pass_cancel: _LinkedEvent, abort_fn: Any) -> Iterator[tuple[str, Any]]:
         pass_sampling = dict(base_sampling)
         if isinstance(base_seed, int) and base_seed > 0:
             pass_sampling["seed"] = base_seed + i
         else:
             pass_sampling.pop("seed", None)
+        if use_python:
+            yield from _collect_run_with_python(
+                svc,
+                messages,
+                kw,
+                ids,
+                thinking,
+                max_new,
+                pass_sampling,
+                cancel,
+                i,
+                max_python_rounds=opts["max_python_rounds"],
+                conf_window=opts["window"],
+                abort_threshold_fn=abort_fn,
+                abort_warmup=opts["abort_warmup"],
+                keep_logprobs=(client_lp_k is not None),
+                pass_cancel=pass_cancel,
+            )
+        else:
+            yield from _collect_run(
+                svc,
+                ids,
+                thinking,
+                tools,
+                max_new,
+                pass_sampling,
+                cancel,
+                i,
+                conf_window=opts["window"],
+                abort_threshold_fn=abort_fn,
+                abort_warmup=opts["abort_warmup"],
+                keep_logprobs=(client_lp_k is not None),
+                pass_cancel=pass_cancel,
+            )
 
-        abort_thresh = None
-        if deepconf_on and ref_conf is not None and opts["abort_ratio"] > 0.0:
-            abort_thresh = ref_conf * opts["abort_ratio"]
+    if use_parallel:
+        # Parallel multi-slot batching (e.g. --parallel 3): launch up to min(n, engine_multi) passes together
+        # so the GPU shares dense projections & MoE reads across all slots, while preserving per-slot STOP <rid>
+        # for both DeepConf online early-abort and live 2/2 high-confidence early-exit.
+        lock = threading.Lock()
+        shared: dict[str, Any] = {
+            "ref_conf": None,
+            "completed": [],
+            "early_tool": False,
+            "early_conf": False,
+        }
+        pass_cancels = [_LinkedEvent(cancel) for _ in range(n)]
+        results: list[Candidate | None] = [None] * n
+        errors: list[BaseException] = []
 
-        cand = None
-        for kind, payload in _collect_run(
-            svc,
-            ids,
-            thinking,
-            tools,
-            max_new,
-            pass_sampling,
-            cancel,
-            i,
-            conf_window=opts["window"],
-            abort_threshold=abort_thresh,
-            abort_warmup=opts["abort_warmup"],
-            keep_logprobs=(client_lp_k is not None),
-        ):
-            if kind == "_cand":
-                cand = payload
-            else:
-                yield kind, payload
-        if cand is None:
-            break
-        cands.append(cand)
-        total_tokens += cand.completion_tokens
-        if i == 0:
-            first_reused = cand.reused
+        def _abort_fn() -> float | None:
+            if not deepconf_on or opts["abort_ratio"] <= 0.0:
+                return None
+            with lock:
+                rc = shared["ref_conf"]
+            return (rc * opts["abort_ratio"]) if rc is not None else None
 
-        # Establish / update online early-abort reference from cleanly completed traces.
-        if (
-            deepconf_on
-            and not cand.aborted
-            and cand.finish == "stop"
-            and _is_usable(cand)
-            and cand.min_group_conf is not None
-            and cand.confidence_tokens >= min(64, opts["window"])
-        ):
-            if ref_conf is None or cand.min_group_conf > ref_conf:
-                ref_conf = cand.min_group_conf
+        def _worker(idx: int) -> None:
+            try:
+                cand = None
+                for kind, payload in _run_one_pass(idx, pass_cancels[idx], _abort_fn):
+                    if kind == "_cand":
+                        cand = payload
+                results[idx] = cand
+                if cand is None:
+                    return
+                with lock:
+                    shared["completed"].append(cand)
+                    if (
+                        deepconf_on
+                        and not cand.aborted
+                        and cand.finish == "stop"
+                        and _is_usable(cand)
+                        and cand.min_group_conf is not None
+                        and cand.confidence_tokens >= min(64, opts["window"])
+                    ):
+                        if shared["ref_conf"] is None or cand.min_group_conf > shared["ref_conf"]:
+                            shared["ref_conf"] = cand.min_group_conf
 
-        # Tool-call fast path: if 2/2 passes produce identical tool calls, no need for pass 3.
-        if tools and i == 1 and len(cands) == 2 and not cands[0].aborted and not cands[1].aborted:
-            sig0 = _tool_signature(cands[0].tool_calls)
-            sig1 = _tool_signature(cands[1].tool_calls)
-            if sig0 is not None and sig0 == sig1:
-                early_tool_agree = True
+                    # Live 2/2 early exit across parallel slots: cancel remaining in-flight slots via STOP <rid>.
+                    done_ok = [c for c in shared["completed"] if not c.aborted and _is_usable(c)]
+                    if len(done_ok) >= 2 and not shared["early_tool"] and not shared["early_conf"]:
+                        if tools:
+                            sigs = [_tool_signature(c.tool_calls) for c in done_ok]
+                            if any(s is not None and sigs.count(s) >= 2 for s in sigs):
+                                shared["early_tool"] = True
+                                for j in range(n):
+                                    if results[j] is None:
+                                        pass_cancels[j].set()
+                        elif deepconf_on and opts["early_exit_conf"] > 0.0:
+                            hc = [
+                                c for c in done_ok
+                                if c.finish == "stop"
+                                and c.confidence_tokens >= opts["window"]
+                                and c.min_group_conf is not None
+                                and c.min_group_conf >= opts["early_exit_conf"]
+                            ]
+                            if len(hc) >= 2:
+                                keys = [extract_consensus_key(c) for c in hc]
+                                if any(k is not None and keys.count(k) >= 2 for k in keys):
+                                    shared["early_conf"] = True
+                                    for j in range(n):
+                                        if results[j] is None:
+                                            pass_cancels[j].set()
+            except BaseException as exc:
+                with lock:
+                    errors.append(exc)
+
+        wave_size = min(n, engine_multi)
+        for wave_start in range(0, n, wave_size):
+            if cancel.is_set() or shared["early_tool"] or shared["early_conf"]:
                 break
+            wave_idxs = list(range(wave_start, min(n, wave_start + wave_size)))
+            threads = [threading.Thread(target=_worker, args=(idx,), daemon=True) for idx in wave_idxs]
+            for th in threads:
+                th.start()
+            while any(th.is_alive() for th in threads):
+                for th in threads:
+                    th.join(timeout=0.2)
+                yield "ping", None
+            if errors:
+                raise errors[0]
 
-        # High-confidence 2/2 early exit on text: when Pass 1 & Pass 2 agree on the exact consensus key
-        # with strong DeepConf confidence (>= early_exit_conf over >= 1 full window), Pass 3 is redundant.
-        if (
-            deepconf_on
-            and not tools
-            and i == 1
-            and n >= 3
-            and len(cands) == 2
-            and opts["early_exit_conf"] > 0.0
-            and _is_usable(cands[0])
-            and _is_usable(cands[1])
-            and cands[0].finish == "stop"
-            and cands[1].finish == "stop"
-            and cands[0].confidence_tokens >= opts["window"]
-            and cands[1].confidence_tokens >= opts["window"]
-            and cands[0].min_group_conf is not None
-            and cands[1].min_group_conf is not None
-            and cands[0].min_group_conf >= opts["early_exit_conf"]
-            and cands[1].min_group_conf >= opts["early_exit_conf"]
-        ):
-            k0 = extract_consensus_key(cands[0])
-            k1 = extract_consensus_key(cands[1])
-            if k0 is not None and k0 == k1:
-                early_conf_agree = True
+        early_tool_agree = bool(shared["early_tool"])
+        early_conf_agree = bool(shared["early_conf"])
+        for idx, cand in enumerate(results):
+            if cand is not None:
+                cands.append(cand)
+                total_tokens += cand.completion_tokens
+                if idx == 0:
+                    first_reused = cand.reused
+    else:
+        for i in range(n):
+            if cancel.is_set():
                 break
+            abort_thresh = (ref_conf * opts["abort_ratio"]) if (deepconf_on and ref_conf is not None and opts["abort_ratio"] > 0.0) else None
+            pass_cancel = _LinkedEvent(cancel)
+            cand = None
+            for kind, payload in _run_one_pass(i, pass_cancel, (lambda t=abort_thresh: t)):
+                if kind == "_cand":
+                    cand = payload
+                else:
+                    yield kind, payload
+            if cand is None:
+                break
+            cands.append(cand)
+            total_tokens += cand.completion_tokens
+            if i == 0:
+                first_reused = cand.reused
+
+            # Establish / update online early-abort reference from cleanly completed traces.
+            if (
+                deepconf_on
+                and not cand.aborted
+                and cand.finish == "stop"
+                and _is_usable(cand)
+                and cand.min_group_conf is not None
+                and cand.confidence_tokens >= min(64, opts["window"])
+            ):
+                if ref_conf is None or cand.min_group_conf > ref_conf:
+                    ref_conf = cand.min_group_conf
+
+            # Tool-call fast path: if 2/2 passes produce identical tool calls, no need for pass 3.
+            if tools and i == 1 and len(cands) == 2 and not cands[0].aborted and not cands[1].aborted:
+                sig0 = _tool_signature(cands[0].tool_calls)
+                sig1 = _tool_signature(cands[1].tool_calls)
+                if sig0 is not None and sig0 == sig1:
+                    early_tool_agree = True
+                    break
+
+            # High-confidence 2/2 early exit on text: when Pass 1 & Pass 2 agree on the exact consensus key
+            # with strong DeepConf confidence (>= early_exit_conf over >= 1 full window), Pass 3 is redundant.
+            if (
+                deepconf_on
+                and not tools
+                and i == 1
+                and n >= 3
+                and len(cands) == 2
+                and opts["early_exit_conf"] > 0.0
+                and _is_usable(cands[0])
+                and _is_usable(cands[1])
+                and cands[0].finish == "stop"
+                and cands[1].finish == "stop"
+                and cands[0].confidence_tokens >= opts["window"]
+                and cands[1].confidence_tokens >= opts["window"]
+                and cands[0].min_group_conf is not None
+                and cands[1].min_group_conf is not None
+                and cands[0].min_group_conf >= opts["early_exit_conf"]
+                and cands[1].min_group_conf >= opts["early_exit_conf"]
+            ):
+                k0 = extract_consensus_key(cands[0])
+                k1 = extract_consensus_key(cands[1])
+                if k0 is not None and k0 == k1:
+                    early_conf_agree = True
+                    break
 
     if cancel.is_set() or not cands:
         yield "done", {

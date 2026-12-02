@@ -81,3 +81,17 @@ En v1 el servidor votaba **a ciegas**:
 | **TOTAL (5 splits)** | — | **`4 / 5` (80%)** | **`64,959`** | **`5 / 5` (100%)** | **`43,175`** | **−33.5%** |
 
 *(Adicionalmente, en preguntas con truncamiento extremo como `biology:12` y `business:16`, v3 redujo el consumo de tokens en **−35.6%** y **−25.0%** respectivamente).*
+
+---
+
+## 4. Evolución v4 y v5: Speculative Sampling Lossless (`temp > 0`), `--parallel 3` y `run_python` Sandboxed
+
+1. **Lossless Speculative Sampling a `temp > 0` (`src/ik2/ik2_kernels.cu`, `ik2_draft.cu`, `ik2_main.cu`):**
+   - `gemv_q8_softcap_logits` (`REG:40, STACK:0, LOCAL:0`, 0 VRAM extra) escribe los logits del drafter in-place en `d->base` y extrae top-64 candidatos (`cand_topk`) para muestrear `d ~ q` y verificar con `min(1, p(d)/q(d))` + residual `norm(max(0, p - q))`.
+   - En RTX 3090: `temp=1.0` pasó de `131.03 → 154.03 tok/s` (**+17.6%**, aceptación `44.8% → 49.3%`), manteniendo `temp=0.0` bit-exacto (`0.0 KL`).
+2. **Budget-forcing nativo + Verificador KV-prefix + Early-Exit `2/2` (`serve/deep_loop.py` v4/v5):**
+   - Inyectar el cierre nativo de Inkling-2 (`<|end_message|><|message_model|><|content_text|>`) al 75% de `max_tokens` eliminó el 100% de truncamientos vacíos (`6/18 → 0/18` en [`v4_deepconf_ab_6q.json`](../benchmarks/deepconf/results/v4_deepconf_ab_6q.json)), rescatando `business:16` (`None → F OK`, `−43.2%` tokens) y `law:4` (`G → E OK`).
+   - `build_verifier_messages` preserva `messages` intacto para reutilizar 100% del KV cache caliente e incluye `Reasoning excerpt` de cada candidato.
+3. **Multi-slot `--parallel 3` + `logprobs` en `serve_multi` + Sandbox `run_python` (`serve/py_sandbox.py`):**
+   - `131K` contexto + `--parallel 3` + drafter caben 100% residentes en `22,974 / 24,576 MiB` VRAM (`1,196 MiB` libres).
+   - En [`v5_deepconf_ab_8q.json`](../benchmarks/deepconf/results/v5_deepconf_ab_8q.json), el throughput agregado end-to-end de `-deep` subió de `129.3 → 167.4 tok/s` (**+29.5%**, pico `185–205 tok/s` en 3 slots con cancelación individual `STOP <rid>`), mientras `run_python` corre aislado en `bwrap --unshare-all --clearenv` sin red, sin `/home`, sin `/etc/passwd` y con `rlimit` estricto de CPU/RAM/procs.

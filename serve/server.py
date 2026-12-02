@@ -2603,6 +2603,7 @@ class Service:
         # the server started: loops seen, and how each was broken (the Monitor's totals, /metrics, Prometheus)
         self.loop_guard = True
         self.deep_alias = False                          # ("deep_alias": true / MAYA_DEEP_ALIAS=1): advertise <model>-deep
+        self.deep_python_tool = False                    # ("deep_python_tool": true): sandboxed run_python in -deep
         self.loop_guard_counts = {"detected": 0, "penalised": 0, "thinking_closed": 0, "stopped": 0, "tool_repeats": 0,
                                   "tool_blocked": 0, "collapsed": 0, "kept_going": 0}
         self.last_timings = None                         # the last finished request's, llama.cpp's names (/v1/status)
@@ -7733,8 +7734,10 @@ def main() -> int:
     if not svc.loop_guard:
         print("[maya] loop guard: off (a request's \"loop_guard\": true turns it on for that request)", flush=True)
     svc.deep_alias = deep_loop.deep_alias_setting(cfg)  # ("deep_alias": true / MAYA_DEEP_ALIAS=1)
+    svc.deep_python_tool = bool(cfg.get("deep_python_tool") is True)
     if svc.deep_alias:
-        print(f"[maya] deep-loop alias enabled: {deep_loop.deep_model_name(svc.model)} (DeepConf + Best-of-3 + Verifier)", flush=True)
+        py_tag = " + run_python sandbox" if svc.deep_python_tool else ""
+        print(f"[maya] deep-loop alias enabled: {deep_loop.deep_model_name(svc.model)} (DeepConf + Best-of-3 + Verifier{py_tag})", flush=True)
     svc.api_key = a.api_key or cfg.get("api_key", "")
     try:
         svc.cors_origins = parse_cors_origins(cfg.get("cors_origins"))

@@ -7,6 +7,8 @@
     "131072",
     "--chunk",
     "4096",
+    "--parallel",
+    "3",
     "--draft",
     "models/mtp.safetensors"
   ],
@@ -25,6 +27,7 @@
   "tokenizer": "ik2/tokenizer",
   "model_name": "inkling-2-mini",
   "deep_alias": true,
+  "deep_python_tool": true,
   "vision": {
     "exe": "build-vision/bin/maya-vision",
     "mmproj": "models/mmproj-BF16.gguf",

@@ -74,6 +74,12 @@ Al dotar al motor CUDA `maya-ik2` de `logprobs` exactos en GPU e integrar **Deep
 
 > En preguntas adicionales de razonamiento largo (`biology:12`, `business:16`), v3 redujo los tokens generados en **−35.6%** (`24,214 → 15,594`) y **−25.0%** (`32,768 → 24,576`). Consulta el análisis técnico completo en [`docs/DEEPCONF_RESEARCH.md`](docs/DEEPCONF_RESEARCH.md) ([English](docs/DEEPCONF_RESEARCH.en.md)).
 
+### 3. Evolución v4 y v5: Speculative Sampling Lossless (`temp > 0`), `--parallel 3` con `logprobs`, Cierre de `<think>` y `run_python` Sandboxed
+
+- **CUDA Lossless Speculative Sampling (`temp > 0`):** reemplazamos la aceptación punto de masa (`q=1`) en `spec_step` por rechazo exacto de Leviathan et al. (2023) (`min(1, p(d)/q(d))` + residual `norm(max(0, p - q))`) con el kernel in-place `gemv_q8_softcap_logits` (`REG:40, STACK:0, LOCAL:0`, 0 VRAM extra). Medido en RTX 3090: `temp=1.0` subió **`131.0 → 154.0 tok/s` (+17.6%, aceptación `44.8% → 49.3%`)**, manteniendo `temp=0.0` **100% bit-exacto (`0.0 KL`)**.
+- **Cierre nativo de `<think>` en Inkling-2 + Verificador con KV Prefix + Early-Exit `2/2`:** cerrar el segmento nativo `<|end_message|><|message_model|><|content_text|>` al 75% del presupuesto eliminó el **100% de truncamientos vacíos de 8K** (`6/18 → 0/18` pasadas) y rescató `business:16` (`None → F OK`, −43.2% tokens) y `law:4` (`G → E OK`) en [`v4_deepconf_ab_6q.json`](benchmarks/deepconf/results/v4_deepconf_ab_6q.json).
+- **v5 `--parallel 3` con `logprobs` en `serve_multi` + Sandbox `run_python` (`serve/py_sandbox.py`):** cableamos `logprobs` en batch (`LP <rid>`) dentro de `serve_multi` (`131K` ctx + `--parallel 3` + drafter en `22.97 / 24.58 GiB` VRAM, `1.20 GiB` libres), elevando el throughput agregado de `-deep` de `129.3 → 167.4 tok/s` punta a punta (**+29.5%**, pico `185–205 tok/s` en 3 slots, ruta solo intacta con drafter lossless) junto a verificación Python aislada con `bwrap --unshare-all` ([`v5_deepconf_ab_8q.json`](benchmarks/deepconf/results/v5_deepconf_ab_8q.json)).
+
 ---
 
 ## Arquitectura de dos capas

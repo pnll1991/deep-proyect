@@ -1,0 +1,81 @@
+{
+  "model": "inkling-2-mini-deep",
+  "n": 8,
+  "correct": 3,
+  "accuracy": 0.375,
+  "total_tokens": 96088,
+  "rows": [
+    {
+      "key": "biology:0",
+      "gold": "B",
+      "base_ok": true,
+      "ans": "B",
+      "ok": true,
+      "tokens": 3239,
+      "elapsed_s": 19.19
+    },
+    {
+      "key": "business:16",
+      "gold": "F",
+      "base_ok": false,
+      "ans": "F",
+      "ok": true,
+      "tokens": 14645,
+      "elapsed_s": 80.76
+    },
+    {
+      "key": "chemistry:12",
+      "gold": "C",
+      "base_ok": false,
+      "ans": "D",
+      "ok": false,
+      "tokens": 3944,
+      "elapsed_s": 21.27
+    },
+    {
+      "key": "health:16",
+      "gold": "A",
+      "base_ok": true,
+      "ans": "E",
+      "ok": false,
+      "tokens": 12279,
+      "elapsed_s": 77.16
+    },
+    {
+      "key": "law:4",
+      "gold": "E",
+      "base_ok": false,
+      "ans": "E",
+      "ok": true,
+      "tokens": 16712,
+      "elapsed_s": 97.88
+    },
+    {
+      "key": "law:8",
+      "gold": "A",
+      "base_ok": false,
+      "ans": "C",
+      "ok": false,
+      "tokens": 29527,
+      "elapsed_s": 178.64
+    },
+    {
+      "key": "math:0",
+      "gold": "H",
+      "base_ok": false,
+      "ans": "A",
+      "ok": false,
+      "tokens": 3334,
+      "elapsed_s": 17.9
+    },
+    {
+      "key": "philosophy:8",
+      "gold": "D",
+      "base_ok": false,
+      "ans": "J",
+      "ok": false,
+      "tokens": 12408,
+      "elapsed_s": 81.14
+    }
+  ]
+}
