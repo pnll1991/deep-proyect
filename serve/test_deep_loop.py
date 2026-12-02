@@ -348,6 +348,19 @@ class DeepLoopTests(unittest.TestCase):
         contents = "".join(x.text for k, x in out if k == "event" and x.kind == "content")
         self.assertIn("the answer is (A)", contents)
 
+    def test_compaction_summary_runs_single_fast_pass(self):
+        svc = FakeService([
+            {"content": "Summary of the conversation so far...", "tokens": 40},
+            {"content": "should not run", "tokens": 10},
+        ])
+        msgs = [{"role": "user", "content": "Please provide a detailed summary of the conversation for compaction."}]
+        out = list(deep_loop.run_deep(svc, msgs, None, {}, [1, 2, 3], True, 16384,
+                                      {"model": "inkling-2-mini-deep"}, threading.Event()))
+        self.assertEqual(len(svc.calls), 1)
+        self.assertEqual(svc.calls[0]["sampling"].get("_req_think_budget"), 6144)
+        contents = "".join(x.text for k, x in out if k == "event" and x.kind == "content")
+        self.assertIn("Summary of the conversation", contents)
+
 
 if __name__ == "__main__":
     unittest.main()

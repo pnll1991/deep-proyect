@@ -67,6 +67,30 @@ DEEPCONF_MIN_WEIGHT = 0.05
 
 _MC_RE = re.compile(r"answer\s+is\s*[:*]*\s*\(?([A-J])\)?[\*\.]?", re.IGNORECASE)
 _BOXED_RE = re.compile(r"\\boxed\{([^{}]{1,120})\}")
+_COMPACTION_RE = re.compile(
+    r"(?:compaction|compact\s+the\s+conversation|summarize\s+(?:the\s+|this\s+)?conversation"
+    r"|conversation\s+summary|summary\s+for\s+(?:the\s+)?next\s+assistant"
+    r"|provide\s+a\s+detailed\s+summary\s+of\s+the\s+conversation"
+    r"|resumen\s+de\s+la\s+conversaci[oó]n|compactar\s+el\s+contexto)",
+    re.IGNORECASE,
+)
+
+
+def is_compaction_request(messages: list[dict] | None) -> bool:
+    """True when the request is an internal thread compaction / conversation summarization turn."""
+    if not messages:
+        return False
+    # Inspect the last user message and any system prompt (tail 2000 chars) for compaction markers.
+    parts: list[str] = []
+    for m in reversed(messages):
+        if m.get("role") == "user":
+            parts.append(_content_to_text(m.get("content"))[-2000:])
+            break
+    for m in messages:
+        if m.get("role") == "system":
+            parts.append(_content_to_text(m.get("content"))[:2000])
+            break
+    return any(_COMPACTION_RE.search(p) for p in parts if p)
 
 
 def deep_alias_setting(cfg: dict | None = None) -> bool:
@@ -716,6 +740,21 @@ def run_deep(svc, messages, tools, kw, ids, thinking, max_new, sampling, cancel)
     t0 = time.monotonic()
     opts = deep_options(sampling or {})
     n = opts["n"]
+
+    # Fast single-pass streaming for internal thread compaction / conversation summarization turns:
+    # avoids running 3x+1 full passes (~40K+ tokens) on housekeeping summaries while keeping -deep
+    # active on all normal chat turns.
+    raw_dl = sampling.get("deep_loop") if isinstance((sampling or {}).get("deep_loop"), dict) else {}
+    if not raw_dl.get("force") and is_compaction_request(messages):
+        single_sampling = dict(sampling or {})
+        if thinking and max_new and int(max_new) >= 512 and opts["think_budget_ratio"] > 0.0:
+            single_sampling["_req_think_budget"] = max(
+                256, min(DEFAULT_THINK_BUDGET_CAP, int(int(max_new) * opts["think_budget_ratio"]))
+            )
+        print(f"[maya] deep_loop: compaction/summary detected ({len(ids)} prompt tok) -> 1-pass fast stream",
+              file=sys.stderr, flush=True)
+        yield from svc.run(ids, thinking, tools, max_new, single_sampling, cancel)
+        return
 
     client_lp_k = _client_logprobs_k(sampling)
     engine_lp_cap = _engine_logprobs_cap(svc)
