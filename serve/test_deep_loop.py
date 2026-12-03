@@ -365,6 +365,98 @@ class DeepLoopTests(unittest.TestCase):
         huge_transcript = "Summarize the following conversation transcript:\n\n" + ("word " * 10000)
         self.assertTrue(deep_loop.is_compaction_request([{"role": "user", "content": huge_transcript}]))
 
+    def test_softcap_two_way_tie_confidence_cap(self):
+        # Under logit_softcap=30, a 50%/50% coin-flip [-0.693, -0.693, -20, -20, -20] used to score 12.28!
+        # Calibrated tie-cap bounds it to ~0.693 while keeping a peaked 99.3% token [-0.007, -5.0, -6.5, -7.0, -7.2] at 5.14.
+        tie_entry = {
+            "logprob": -0.6931,
+            "top_logprobs": [
+                {"logprob": -0.6931},
+                {"logprob": -0.6931},
+                {"logprob": -20.0},
+                {"logprob": -20.0},
+                {"logprob": -20.0},
+            ],
+        }
+        peaked_entry = {
+            "logprob": -0.007,
+            "top_logprobs": [
+                {"logprob": -0.007},
+                {"logprob": -5.0},
+                {"logprob": -6.5},
+                {"logprob": -7.0},
+                {"logprob": -7.2},
+            ],
+        }
+        c_tie = deep_loop.token_confidence(tie_entry)
+        c_peaked = deep_loop.token_confidence(peaked_entry)
+        self.assertAlmostEqual(c_tie, 0.6931, places=3)
+        self.assertGreater(c_peaked, 5.0)
+        self.assertLess(c_tie, c_peaked)
+
+    def test_cisc_softmax_voting_and_high_posterior_skip(self):
+        # Linear sum would pick shaky majority 2.2 + 2.2 = 4.4 > 4.3; CISC exp(0.65 * d_conf) picks crisp 4.3!
+        cands = [
+            deep_loop.Candidate(index=0, content="the answer is (E)", min_group_conf=2.2, confidence_tokens=32),
+            deep_loop.Candidate(index=1, content="the answer is (G)", min_group_conf=4.3, confidence_tokens=32),
+            deep_loop.Candidate(index=2, content="the answer is (E)", min_group_conf=2.2, confidence_tokens=32),
+        ]
+        winner, unanimous, key, post, cnt = deep_loop.select_majority_candidate(cands, return_posterior=True)
+        self.assertFalse(unanimous)
+        self.assertEqual(key, ("mc", "G"))
+        self.assertEqual(winner.index, 1)
+        self.assertGreater(post, 0.65)
+        self.assertEqual(cnt, 1)
+
+        # High-posterior 2/3 majority (two 5.0 traces vs one 1.8 trace -> >95% CISC posterior) skips Verifier!
+        svc = FakeService([
+            {"reasoning": "r0", "reasoning_lp": _mk_lp_entries(16, -5.0), "content": "the answer is (B)", "tokens": 20},
+            {"reasoning": "r1", "reasoning_lp": _mk_lp_entries(16, -1.8), "content": "the answer is (C)", "tokens": 20},
+            {"reasoning": "r2", "reasoning_lp": _mk_lp_entries(16, -5.1), "content": "the answer is (B)", "tokens": 20},
+            {"content": "verifier should not run", "tokens": 20},
+        ], engine_logprobs=20)
+        req = {"model": "inkling-2-mini-deep", "deep_loop": {"window": 8, "abort_ratio": 0.0}}
+        out = list(deep_loop.run_deep(svc, [{"role": "user", "content": "Q"}], None, {}, [1, 2], True, 1024, req, threading.Event()))
+        self.assertEqual(len(svc.calls), 3)  # Verifier skipped via cisc-posterior!
+        contents = "".join(x.text for k, x in out if k == "event" and x.kind == "content")
+        self.assertIn("(B)", contents)
+
+    def test_adaptive_ladder_solo_exit_and_live_reasoning_stream(self):
+        # Rock-solid Pass 0 (conf=6.2 >= solo_exit_conf=5.5) exits in 1 solo pass and streams <think> live without duplication!
+        svc = FakeService([
+            {"reasoning": "Step 1. Step 2.", "reasoning_lp": _mk_lp_entries(16, -6.2), "content": "the answer is (A)", "tokens": 24},
+            {"content": "should not run", "tokens": 20},
+            {"content": "should not run", "tokens": 20},
+        ], engine_logprobs=20, engine_multi=3)
+        req = {"model": "inkling-2-mini-deep", "stream": True, "deep_loop": {"window": 8}}
+        out = list(deep_loop.run_deep(svc, [{"role": "user", "content": "Easy math Q"}], None, {}, [1, 2], True, 1024, req, threading.Event()))
+        self.assertEqual(len(svc.calls), 1)
+        self.assertAlmostEqual(svc.calls[0]["sampling"].get("min_p"), 0.05)
+        reason_evs = [ev.text for k, ev in out if k == "event" and ev.kind == "reasoning"]
+        self.assertEqual("".join(reason_evs), "Step 1. Step 2.")
+
+    def test_python_router_and_ast_json_consensus(self):
+        self.assertTrue(deep_loop.should_use_python_tool([{"role": "user", "content": "Calcula 37 * 49 + 12"}]))
+        self.assertFalse(deep_loop.should_use_python_tool([{"role": "user", "content": "Write a haiku about autumn leaves."}]))
+        # Sticky once run_python appeared in history:
+        sticky_msgs = [
+            {"role": "user", "content": "17*23"},
+            {"role": "assistant", "content": "", "tool_calls": [{"function": {"name": "run_python", "arguments": "{}"}}]},
+            {"role": "tool", "name": "run_python", "content": "391"},
+            {"role": "user", "content": "Explain that result in plain words."},
+        ]
+        self.assertTrue(deep_loop.should_use_python_tool(sticky_msgs))
+
+        # AST normalization matches functions despite different docstrings, whitespace, and type annotations!
+        c1 = deep_loop.Candidate(index=0, content='```python\ndef add(a: int, b: int) -> int:\n    """Sum."""\n    return a + b\n```')
+        c2 = deep_loop.Candidate(index=1, content="```python\ndef add(a, b):\n    return a+b\n```")
+        self.assertEqual(deep_loop.extract_consensus_key(c1), deep_loop.extract_consensus_key(c2))
+
+        # Canonical JSON matches regardless of key order or formatting!
+        j1 = deep_loop.Candidate(index=0, content='```json\n{"b": 2, "a": [1, 3]}\n```')
+        j2 = deep_loop.Candidate(index=1, content='{"a":[1,3],"b":2}')
+        self.assertEqual(deep_loop.extract_consensus_key(j1), deep_loop.extract_consensus_key(j2))
+
 
 if __name__ == "__main__":
     unittest.main()

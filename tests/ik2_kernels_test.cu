@@ -3534,6 +3534,120 @@ void test_round5_kernels() {
     }
 }
 
+void test_quest_sparse_kv() {
+    const int H = 48, KV = 8, D = 128, KD = KV * D, d_rel = 16, extent = 2048;
+    const int n_pages = 40;               // 10,240 tokens
+    const int prefill_n = 39 * 256 + 10;  // 9,994 tokens -> last pos 9,993 on lp=39
+    const int budget = 16;                // 1 head + 5 mid + 10 tail
+    const int needle_lp = 13;
+    const float k_scale = 16.0f, v_scale = 32.0f;
+    const float k_inv = 1.0f / k_scale, v_inv = 1.0f / v_scale;
+
+    // Permuted physical page table to verify page_table indirection end-to-end
+    std::vector<int> pt_h(n_pages);
+    for (int i = 0; i < n_pages; ++i) pt_h[i] = (n_pages - 1) - i;
+
+    std::vector<uint8_t> kc8_h((size_t) n_pages * 256 * KD, 0);
+    std::vector<uint8_t> vc8_h((size_t) n_pages * 256 * KD, 0);
+    // Small background keys (~0.0625 after * k_inv), zero values except at needle_pos
+    for (size_t i = 0; i < kc8_h.size(); ++i) kc8_h[i] = 0x38;  // FP8 E4M3 1.0 -> 1.0 / 16 = 0.0625
+
+    // Plant strong orthogonal needle key (+8.0 -> FP8 128.0 = 0x58) & distinct value (+4.0 -> FP8 128.0 = 0x58)
+    const int needle_phys = pt_h[needle_lp];
+    const size_t needle_row = ((size_t) needle_phys << 8) | 77;
+    for (int d = 0; d < D; ++d) {
+        kc8_h[(needle_row * KV + 2) * D + d] = (d & 1) ? 0xD8 : 0x58;   // -128 or +128 -> -8.0 or +8.0
+        vc8_h[(needle_row * KV + 2) * D + d] = (d < 64) ? 0x58 : 0xD8;  // +4.0 or -4.0
+    }
+
+    // Query matching group 2's needle direction so needle_lp dominates softmax
+    std::vector<uint16_t> q16_h((size_t) H * D);
+    for (int h = 0; h < H; ++h) {
+        for (int d = 0; d < D; ++d) {
+            const float v = (h / (H / KV) == 2) ? ((d & 1) ? -3.0f : 3.0f) : 0.05f;
+            q16_h[(size_t) h * D + d] = __half_as_ushort(__float2half(v));
+        }
+    }
+    const auto r_h = fvec((size_t) H * d_rel, 0.2f);
+    const auto sink_h = fvec(H, -4.0f);
+    const auto proj_h = fvec((size_t) extent * d_rel, 0.1f);
+    const auto gate_h = fvec((size_t) H * D, 1.0f);
+
+    int* d_pt = dev(pt_h);
+    uint8_t *d_kc8 = dev(kc8_h), *d_vc8 = dev(vc8_h);
+    uint32_t* d_bbox = dev_n<uint32_t>((size_t) n_pages * KD);
+    CU(cudaMemset(d_bbox, 0, (size_t) n_pages * KD * sizeof(uint32_t)));
+
+    k::quest_build_pages_fp8(d_kc8, d_pt, 0, prefill_n, KV, D, k_inv, d_bbox, 0);
+
+    // Append 1 decode token at pos = prefill_n and test quest_update_tokens_fp8 + quest_select_pages
+    const int qpos = prefill_n;
+    const int phys_last = pt_h[qpos >> 8];
+    const size_t q_row = ((size_t) phys_last << 8) | (qpos & 255);
+    std::vector<uint8_t> one_k(KD, 0x38);
+    CU(cudaMemcpy(d_kc8 + q_row * KD, one_k.data(), KD, cudaMemcpyHostToDevice));
+
+    int* d_pos = dev(std::vector<int>{qpos});
+    k::quest_update_tokens_fp8(d_kc8, d_pt, d_pos, 1, KV, D, k_inv, d_bbox, 0);
+
+    uint16_t* d_q16 = dev(q16_h);
+    int* d_spt = dev_n<int>(2048);
+    int* d_spos = dev_n<int>(8);
+    k::quest_select_pages(d_q16, H * D, 1, H, KV, D, d_bbox, d_pt, d_pos, budget, d_spt, d_spos, 0);
+
+    const auto spt_h = host(d_spt, budget);
+    const auto spos_h = host(d_spos, 1);
+    expect_true("quest pins Page 0", spt_h[0] == pt_h[0]);
+    bool found_needle = false;
+    for (int i = 1; i < 6; ++i)
+        if (spt_h[i] == pt_h[needle_lp]) found_needle = true;
+    expect_true("quest retrieves planted needle page", found_needle);
+    bool tail_exact = true;
+    for (int i = 0; i < 10; ++i)
+        if (spt_h[6 + i] != pt_h[30 + i]) tail_exact = false;
+    expect_true("quest pins exact last 10 local pages", tail_exact);
+    expect_true("quest remaps sparse_pos preserving page offset",
+                spos_h[0] == ((budget - 1) << 8) + (qpos & 255));
+
+    // Compare dense vs Quest-sparse attn_decode_mma_fp8 on the needle retrieval query
+    float *d_r = dev(r_h), *d_sink = dev(sink_h), *d_proj = dev(proj_h), *d_gate = dev(gate_h);
+    float* d_scratch = dev_n<float>((size_t) H * 64 * 130);
+    float *d_out_dense = dev_n<float>((size_t) H * D), *d_out_sparse = dev_n<float>((size_t) H * D);
+    uint16_t *d_o16_dense = dev_n<uint16_t>((size_t) H * D), *d_o16_sparse = dev_n<uint16_t>((size_t) H * D);
+    const float qk_sc = (1.0f / std::sqrt((float) D)) * k_inv;
+    k::attn_decode_mma_fp8(d_q16, d_r, d_sink, d_kc8, d_vc8, 0, H, KV, d_pos, 0, 16, qk_sc, v_inv, d_proj, d_rel,
+                           extent, 1 << 30, d_scratch, d_out_dense, d_gate, d_o16_dense, 0, d_pt);
+    k::attn_decode_mma_fp8(d_q16, d_r, d_sink, d_kc8, d_vc8, 0, H, KV, d_spos, 0, 16, qk_sc, v_inv, d_proj, d_rel,
+                           extent, 1 << 30, d_scratch, d_out_sparse, d_gate, d_o16_sparse, 0, d_spt);
+    const auto dense_ref = host(d_out_dense, (size_t) H * D);
+    const auto sparse_got = host(d_out_sparse, (size_t) H * D);
+    // Group 2 heads (h = 12..17) attend to needle_pos with >0.9999 weight -> exact retrieval match!
+    std::vector<float> g2_got(6 * D);
+    std::vector<double> g2_want(6 * D);
+    for (int i = 0; i < 6 * D; ++i) {
+        g2_got[i] = sparse_got[12 * D + i];
+        g2_want[i] = dense_ref[12 * D + i];
+    }
+    expect("quest sparse vs dense needle head output", g2_got, g2_want, 1e-4, 1e-4);
+
+    // Also test T=4 verify window straddling page boundary (pos = 38*256+254 .. 39*256+1)
+    std::vector<int> blk_pos = {38 * 256 + 254, 38 * 256 + 255, 39 * 256 + 0, 39 * 256 + 1};
+    std::vector<uint16_t> q16_blk((size_t) 4 * H * D);
+    for (int t = 0; t < 4; ++t) std::copy(q16_h.begin(), q16_h.end(), q16_blk.begin() + (size_t) t * H * D);
+    int* d_bpos = dev(blk_pos);
+    uint16_t* d_bq16 = dev(q16_blk);
+    k::quest_select_pages(d_bq16, H * D, 4, H, KV, D, d_bbox, d_pt, d_bpos, budget, d_spt, d_spos, 0);
+    const auto bspos_h = host(d_spos, 4);
+    expect_true("quest T=4 straddle pos[0]", bspos_h[0] == ((budget - 2) << 8) + 254);
+    expect_true("quest T=4 straddle pos[2]", bspos_h[2] == ((budget - 1) << 8) + 0);
+
+    for (void* p : {(void*) d_pt, (void*) d_kc8, (void*) d_vc8, (void*) d_bbox, (void*) d_pos, (void*) d_q16,
+                    (void*) d_spt, (void*) d_spos, (void*) d_r, (void*) d_sink, (void*) d_proj, (void*) d_gate,
+                    (void*) d_scratch, (void*) d_out_dense, (void*) d_out_sparse, (void*) d_o16_dense,
+                    (void*) d_o16_sparse, (void*) d_bpos, (void*) d_bq16})
+        cudaFree(p);
+}
+
 int main() {
     int dev_count = 0;
     CU(cudaGetDeviceCount(&dev_count));
@@ -3572,6 +3686,7 @@ int main() {
     test_experts_pf_nvfp4();
     test_round3_kernels();
     test_round5_kernels();
+    test_quest_sparse_kv();
     std::printf(g_fail ? "FAILED: %d check(s)\n" : "all passed\n", g_fail);
     return g_fail ? 1 : 0;
 }

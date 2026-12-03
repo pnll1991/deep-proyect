@@ -1712,8 +1712,11 @@ class StrataEngine:
         done = False
         try:
             try:
-                self.proc.stdin.write(f"{head} {','.join(str(int(t)) for t in ids)}\n")
-                self.proc.stdin.flush()
+                with self.__dict__.setdefault("_stdin_lock", threading.Lock()):
+                    ids_s = (join_ids_memo(self.__dict__.setdefault("_join_memo", {}), ids)
+                             if prompt_memo_on() else ",".join(str(int(t)) for t in ids))
+                    self.proc.stdin.write(f"{head} {ids_s}\n")
+                    self.proc.stdin.flush()
             except OSError:
                 raise EngineDied(f"the engine stopped unexpectedly (exit code {self.exit_code()})") from None
             heard, stall = time.monotonic(), {}
@@ -4387,8 +4390,15 @@ class Service:
         # the next goes on with it (the engine's own close, its think_budget, comes later, for reasoning with none)
         soft, think_end = (sampling or {}).get("_think_soft"), (sampling or {}).get("_think_end")
         hard = (sampling or {}).get("_think_budget")
-        soft_text = self._guard_piece() if (isinstance(soft, int) or (isinstance(hard, int) and hard > 0)) and isinstance(think_end, int) else None
+        deer_on = os.environ.get("MAYA_DEER_EXIT", "1").strip().lower() not in ("0", "false", "no", "off")
+        soft_text = self._guard_piece() if (isinstance(soft, int) or (isinstance(hard, int) and hard > 0) or deer_on) and isinstance(think_end, int) else None
         tail_text = ""
+        deer_buf = ""
+        deer_concluded = False
+        deer_rechecks = 0
+        deer_last_recheck_pos = -999
+        _deer_concl_markers = ("the answer is", "\\boxed{", "final answer:", "la respuesta es", "por lo tanto, la respuesta")
+        _deer_recheck_markers = ("wait, let me", "let me double-check", "let me double check", "let me re-check", "espera, déjame", "espera, dejame")
         while True:
             last0 = getattr(self.engine, "last", None)
             smp_call, n_call = guard.sampling(smp, len(produced), left) if guard is not None else (smp, left)
@@ -4411,10 +4421,25 @@ class Service:
                         if t == think_end:
                             soft_text = None            # (closed: by the model, or the engine's budget)
                         else:
-                            tail_text = (tail_text + (soft_text(t) or ""))[-16:]
+                            piece = soft_text(t) or ""
+                            tail_text = (tail_text + piece)[-16:]
+                            deer_hit = False
+                            if deer_on and piece and len(produced) >= 768:
+                                deer_buf = (deer_buf + piece)[-96:]
+                                low_buf = deer_buf.lower()
+                                if not deer_concluded:
+                                    if any(m in low_buf for m in _deer_concl_markers):
+                                        deer_concluded = True
+                                        deer_last_recheck_pos = len(produced)
+                                elif len(produced) - deer_last_recheck_pos >= 48:
+                                    if any(m in low_buf[-40:] for m in _deer_recheck_markers):
+                                        deer_rechecks += 1
+                                        deer_last_recheck_pos = len(produced)
+                                if deer_concluded and deer_rechecks >= 3 and think_boundary(tail_text):
+                                    deer_hit = True
                             soft_hit = isinstance(soft, int) and len(produced) >= soft and think_boundary(tail_text)
                             hard_hit = isinstance(hard, int) and hard > 0 and len(produced) > hard
-                            if (soft_hit or hard_hit) and len(produced) < max_new - 1:
+                            if (soft_hit or hard_hit or deer_hit) and len(produced) < max_new - 1:
                                 closed = True
                     if guard is not None:
                         got += 1
@@ -4477,7 +4502,8 @@ class Service:
             if act is not None:                         # a loop: what is kept, then on from there - or the end
                 del produced[max(sent, len(produced) - act.drop):]   # (what was sent stays sent: only the held tail goes)
                 if act.kind == loop_guard.CLOSE_THINKING:
-                    produced.append(guard.think_end)
+                    close_seq = getattr(self, "think_close_ids", None) or [guard.think_end]
+                    produced.extend(close_seq)
                 guard.resume(produced, act)
                 self._loop_noted(act, len(produced))
                 if act.kind == loop_guard.STOP or len(produced) >= max_new or cancel.is_set() or self.stopping:

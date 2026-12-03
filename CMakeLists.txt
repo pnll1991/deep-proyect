@@ -911,6 +911,15 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
       target_compile_options(maya-ik2 PRIVATE
         $<$<COMPILE_LANGUAGE:CXX>:/utf-8>
         $<$<COMPILE_LANGUAGE:CUDA>:-Xcompiler=/utf-8>)
+    else()
+      target_compile_options(ik2_kernels PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:--extra-device-vectorization>)
+      target_compile_options(maya-ik2 PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:--extra-device-vectorization>)
+      if(STRATA_CPU_X86 AND NOT STRATA_PORTABLE)
+        target_compile_options(ik2_kernels PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:-Xcompiler=-march=native,-ffp-contract=off>)
+        target_compile_options(maya-ik2 PRIVATE
+          $<$<COMPILE_LANGUAGE:CXX>:-march=native;-ffp-contract=off>
+          $<$<COMPILE_LANGUAGE:CUDA>:-Xcompiler=-march=native,-ffp-contract=off>)
+      endif()
     endif()
     if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|amd64|AMD64)$" AND CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
       find_package(OpenMP QUIET COMPONENTS CXX)

@@ -8,6 +8,7 @@
 // CUDA only for now (no HIP mapping yet).
 #pragma once
 
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <cuda_runtime.h>
@@ -18,6 +19,9 @@ namespace ik2::k {
 constexpr int kKvPageShift = 8;
 constexpr int kKvPageSize = 1 << kKvPageShift;
 constexpr int kKvPageMask = kKvPageSize - 1;
+
+/// Compute capability class (70, 75, 80+).
+int arch_class();
 
 /// y = x * rsqrt(mean(x^2) + eps) * w per row of D (w null: no weight).  x and y may alias.
 void rms(const float* x, const float* w, int rows, int D, float eps, float* y, cudaStream_t s);
@@ -415,8 +419,24 @@ void draft_attn_f16(const float* q, const uint16_t* kc, const uint16_t* vc, int 
 void draft_attn_f16_d(const float* q, const uint16_t* kc, const uint16_t* vc, const int* pos_d, int window, int S,
                       const float* kb, const float* vb, int nq, int H, int Hkv, float scale, float* scratch,
                       float* out, cudaStream_t s, int cap);
+/// ... over an FP8 E4M3 context cache (Tensor Core MMA on sm_80+).
+void draft_attn_fp8(const float* q, const uint8_t* kc, const uint8_t* vc, int k_lo, int k_hi, const float* kb,
+                    const float* vb, int nq, int H, int Hkv, float scale, float k_inv, float v_inv, float* scratch,
+                    float* out, cudaStream_t s, int cap);
+/// CUDA-graph-capturable Tensor Core / scalar drafter attention reading par[0] = P on device.
+void draft_attn_dyn_f16(const float* q, const uint16_t* kc, const uint16_t* vc, const int* par, int span,
+                        const float* kb, const float* vb, int nq, int H, int Hkv, float scale, float* scratch,
+                        float* out, cudaStream_t s, int cap);
+void draft_attn_dyn_fp8(const float* q, const uint8_t* kc, const uint8_t* vc, const int* par, int span,
+                        const float* kb, const float* vb, int nq, int H, int Hkv, float scale, float k_inv,
+                        float v_inv, float* scratch, float* out, cudaStream_t s, int cap);
+size_t draft_attn_scratch(int H);
+/// y [n] = E4M3 of x [n] * scale (saturating at +-448).
+void to_e4m3(const float* x, size_t n, float scale, uint8_t* y, cudaStream_t s);
 /// out [T][F] BF16 = silu(gu[t][f]) * gu[t][F + f] (gu [T][2 F] F32: gate's then up's).
 void silu_mul_bf16(const float* gu, int T, int F, uint16_t* out, cudaStream_t s);
+/// ... as FP16 (input of q8_tile when drafter matrices are Q8_0).
+void silu_mul_f16(const float* gu, int T, int F, uint16_t* out, cudaStream_t s);
 /// The Markov head's input [state (R); emb[prev] (R, BF16 table); hidden (C); f (C)] as BF16 into out [2 R + 2 C].
 void rnn_inputs(const float* state, const uint16_t* emb, const int* prev, const float* hidden, const float* f, int R,
                 int C, uint16_t* out, cudaStream_t s);
@@ -427,14 +447,28 @@ void rnn_gates(const float* proj, const float* bias, int R, float* state, float*
 void argmax_sum(const float* a, const float* b, const float* c, int n, int* out, cudaStream_t s);
 /// out[r] = argmax over c < n_cols of x[r * ld + c] for 0 <= r < n_rows (ties: the lower index), written on the device.
 void argmax_rows(const float* x, int ld, int n_rows, int n_cols, int* out, cudaStream_t s);
+/// Deterministic Common-Random-Numbers Gumbel(0, 1) noise from (salt, pos, token) for 0.0-KL graphed spec sampling.
+#if defined(__CUDACC__) || defined(__HIPCC__)
+__host__ __device__
+#endif
+inline float gumbel_noise(uint64_t salt, int pos, int token) {
+    uint64_t z = salt + 0x9E3779B97F4A7C15ull * ((uint64_t) (uint32_t) pos + 1ull) +
+                 0xD6E8FEB86659FD93ull * ((uint64_t) (uint32_t) token + 1ull);
+    z ^= z >> 30, z *= 0xBF58476D1CE4E5B9ull, z ^= z >> 27, z *= 0x94D049BB133111EBull, z ^= z >> 31;
+    const float e = ((float) (uint32_t) (z >> 40) + 0.5f) * (1.0f / 16777216.0f);
+    return -logf(-log1pf(-e));
+}
 /// *out = argmax over v < n of (base[v] + bias_f16[v] + sum_{r<R} W[r * ld + v] * x[r]), where W is [R][ld] FP16,
 /// x is [R] F32, base (optional) is [n] F32, bias_f16 (optional) is [n] FP16.  Ties: the lower index.
 void argmax_gemv_f16(const uint16_t* W, int ld, const float* x, const float* base, const uint16_t* bias_f16,
-                     int R, int n, int* out, cudaStream_t s);
+                     int R, int n, int* out, cudaStream_t s, const int* noise_meta = nullptr, int pos_off = 0,
+                     float cap = 0.0f);
 /// Per-row quantized INT8 variant of argmax_gemv_f16 (halves Markov fold_w VRAM & DRAM reads for drafter proposals):
 /// *out = argmax over v < n of (base[v] + bias_f16[v] + sum_{r<R} (W_q8[r * ld + v] * row_scale[r]) * x[r]).
+/// When noise_meta != nullptr and noise_meta[4] != 0, scores softcap(logit, cap) * inv_temp + gumbel_noise(salt, P + pos_off, v).
 void argmax_gemv_q8(const int8_t* W_q8, int ld, const float* row_scale, const float* x, const float* base,
-                    const uint16_t* bias_f16, int R, int n, int* out, cudaStream_t s);
+                    const uint16_t* bias_f16, int R, int n, int* out, cudaStream_t s, const int* noise_meta = nullptr,
+                    int pos_off = 0, float cap = 0.0f);
 /// Writes softcapped draft logits out[v] = softcap(base[v] + bias_f16[v] + sum_r (W_q8[r*ld+v]*row_scale[r])*x[r], cap)
 /// (out may alias base in-place). Used by lossless speculative sampling at temp > 0.
 void gemv_q8_softcap_logits(const int8_t* W_q8, int ld, const float* row_scale, const float* x, const float* base,
@@ -445,10 +479,11 @@ void gemv_f16_softcap_logits(const uint16_t* W, int ld, const float* x, const fl
 void draft_mv_bf16_block(const uint16_t* w, int N, int K, const float* x, int T, float* y, int ldy, cudaStream_t s);
 /// Drafter BF16 weight x BF16 vector GEMV (T = 1, K multiple of 8): Markov RNN projection without cuBLAS M=1 overhead.
 void draft_mv_bf16_bf16(const uint16_t* w, int N, int K, const uint16_t* x, float* y, cudaStream_t s);
-/// Drafter fused K RMSNorm + NeoX RoPE + ring-wrapped K/V store (FP16 if kc16 non-null, else FP32), driven by device pos0.
+/// Drafter fused K RMSNorm + NeoX RoPE + ring-wrapped K/V store (FP8 if kc8 non-null, FP16 if kc16 non-null, else FP32).
 void draft_ctx_kv_store(const float* kd, const float* vd, const float* k_norm, const int* pos0_d, int m, int cap,
                         int KV, float eps, float theta, uint16_t* kc16, uint16_t* vc16, float* kc32, float* vc32,
-                        cudaStream_t s);
+                        cudaStream_t s, uint8_t* kc8 = nullptr, uint8_t* vc8 = nullptr, float k_scale = 16.0f,
+                        float v_scale = 4.0f);
 
 // ---- the weights' decodes (ggml's block types; values exactly ggml's dequantize_row_*, then rounded to the output)
 
@@ -584,5 +619,18 @@ void attn_slots_f16(const uint16_t* q16, const float* r, int r_ld, const float* 
                     const int* page_tables, int pt_stride, int B, int n_split, float qk_scale, const float* proj,
                     int d_rel, int extent, int window, float* scratch, float* out, const float* gate, int gate_ld,
                     uint16_t* out16, cudaStream_t s);
+
+// ---- Quest page-level [min_k, max_k] bounding-box sparse KV attention (CUDA-Graph-capturable)
+/// Rebuilds FP16x2 (min_k, max_k) bounding boxes for logical pages touched by prefill range [pos0 .. pos0 + n - 1].
+void quest_build_pages_fp8(const uint8_t* kc8, const int* page_table, int pos0, int n, int KV, int D, float k_inv,
+                           uint32_t* bbox, cudaStream_t s);
+/// Incrementally updates FP16x2 (min_k, max_k) bounding boxes for T = 1..8 decode/verify tokens at device pos_d[0..T-1].
+void quest_update_tokens_fp8(const uint8_t* kc8, const int* page_table, const int* pos_d, int T, int KV, int D,
+                             float k_inv, uint32_t* bbox, cudaStream_t s, const int* slot_ids = nullptr,
+                             int pt_stride = 0);
+/// Selects Top-(budget_pages) KV pages (pinning Page 0 + last 10 local pages >= 2048 extent) into sparse_pt & sparse_pos.
+void quest_select_pages(const uint16_t* q16, int q_ld, int T, int H, int KV, int D, const uint32_t* bbox,
+                        const int* page_table, const int* pos_d, int budget_pages, int* sparse_pt, int* sparse_pos,
+                        cudaStream_t s);
 
 }  // namespace ik2::k

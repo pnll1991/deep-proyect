@@ -217,6 +217,20 @@ class Parser(unittest.TestCase):
         out = r.feed(MODEL + "get_weather" + CALL + '{"name":"get_weather","args":{"ci') + r.finish()
         self.assertEqual(out, '{"name":"get_weather","args":{"ci')
 
+    def test_streamed_tool_call_deltas(self):
+        p = OutputParser(thinking=True, stream_tools=True, inkling=True)
+        text = MODEL + THINK + "Check." + END + call("get_weather", {"city": "Buenos Aires", "days": 3}) + EOS
+        evs = []
+        for ch in text:
+            evs.extend(p.feed(ch))
+        evs.extend(p.finish())
+        kinds = [e.kind for e in evs]
+        self.assertIn("tool_start", kinds)
+        self.assertIn("tool_args", kinds)
+        self.assertIn("tool_call", kinds)
+        final_tc = [e.call for e in evs if e.kind == "tool_call"][0]
+        self.assertEqual((final_tc.name, final_tc.arguments), ("get_weather", {"city": "Buenos Aires", "days": 3}))
+
 
 class Serving(unittest.TestCase):
     def test_stop(self):

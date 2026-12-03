@@ -264,6 +264,7 @@ struct Layer {
     // the state: of the visit being run (bind_visit)
     uint16_t *kc = nullptr, *vc = nullptr;         // FP16 [kv_cap][KV * D] (IK2_KV=f16)
     uint8_t *kc8 = nullptr, *vc8 = nullptr;        // FP8 E4M3 [kv_cap][KV * D] (IK2_KV=fp8)
+    uint32_t* bbox = nullptr;                      // Quest [n_pages][KV * D] FP16x2 (min_k, max_k)
     int kv_cap = 0;
     const int* page_table = nullptr;               // device [g_kv_max_pages] for paged global KV (null if unpaged/sliding)
     float *h_k, *h_v, *h_attn, *h_mlp;             // conv histories [3][C']
@@ -277,6 +278,10 @@ int g_parallel = 1;
 int g_kv_total_pages = 0;       // physical pages in shared global KV pool (0 when g_parallel == 1)
 int g_kv_max_pages = 0;         // max logical pages per slot
 int* g_kv_pt_d = nullptr;       // device [g_parallel][g_kv_max_pages] page tables (null when g_parallel == 1)
+bool g_sparse_kv = false;       // IK2_SPARSE_KV=1: Quest page-level [min_k, max_k] sparse FP8 KV attention
+int g_sparse_budget_pages = 64; // IK2_SPARSE_BUDGET_PAGES: Top-K pages kept per decode/verify step (default 64 = 16,384 tokens)
+int* g_sparse_pt_d = nullptr;   // device [max_pages] temporary selected page table (CUDA-Graph-capturable)
+int* g_sparse_pos_d = nullptr;  // device [kBlockMax] remapped effective positions (CUDA-Graph-capturable)
 
 // A layer visit and its own state.  Without a loop a visit is a layer; a looped core's layer is visited once a pass,
 // each time with that visit's K / V cache and conv histories (the weights, and the experts in the cache, are the
@@ -286,6 +291,7 @@ struct Visit {
     int pass = 0;     // the core's pass (0: its first, or a layer outside the core)
     uint16_t *kc = nullptr, *vc = nullptr;
     uint8_t *kc8 = nullptr, *vc8 = nullptr;
+    uint32_t* bbox = nullptr;
     int kv_cap = 0;
     float *h_k = nullptr, *h_v = nullptr, *h_attn = nullptr, *h_mlp = nullptr;
     float *rec_old[4] = {}, *rec_x[4] = {};
@@ -311,6 +317,7 @@ inline Layer& bind_visit(Model& M, int v, int slot = 0) {
     Ly.vc = Vi.vc ? Vi.vc + kv_off : nullptr;
     Ly.kc8 = Vi.kc8 ? Vi.kc8 + kv_off : nullptr;
     Ly.vc8 = Vi.vc8 ? Vi.vc8 + kv_off : nullptr;
+    Ly.bbox = Vi.bbox;
     Ly.kv_cap = Vi.kv_cap;
     Ly.page_table = (!Ly.sliding && g_kv_pt_d) ? (g_kv_pt_d + (size_t) slot * g_kv_max_pages) : nullptr;
     Ly.h_k = Vi.h_k + (size_t) slot * 3 * KD;
@@ -735,7 +742,7 @@ void matmul(const Mat& m, const float* x32, const uint16_t* x16, int T, float* Y
         gemm16(m.f16, m.N, m.K, x16, T, Y, ldy);
         return;
     }
-    static const bool use_q8_tile = getenv("IK2_Q8_TILE") && atoi(getenv("IK2_Q8_TILE"));
+    static const bool use_q8_tile = !(getenv("IK2_Q8_TILE") && !atoi(getenv("IK2_Q8_TILE")));
     if (use_q8_tile && allow_short_batch_products() && m.q8 && T >= 2 && T <= 16 && m.K % 32 == 0) {
         k::q8_tile(m.q8, m.q8d, m.N, m.K, x16, T, Y, ldy, g_s);
         return;
@@ -1769,6 +1776,9 @@ void run_layer_attn(const Model& M, Layer& Ly, int l, int T, int pos0, const flo
         k::prep_qkv_r_fp8(q_p, Ly.q_clip, W.kconv, Ly.kc8, W.vconv, Ly.vc8, r_p, Ly.r_clip, T, c.H, c.KV, c.D, c.d_rel,
                           c.qk_clip, c.rel_clip, c.eps, Ly.sliding ? nullptr : pos_p, c.alpha, c.n_floor, pos0,
                           Ly.kv_cap, k_scale, v_scale, g_s, Ly.page_table);
+        if (Ly.bbox && !Ly.sliding) {
+            k::quest_build_pages_fp8(Ly.kc8, Ly.page_table, pos0, T, c.KV, c.D, k_inv, Ly.bbox, g_s);
+        }
     } else {
         k::prep_qkv_r_f16(q_p, Ly.q_clip, W.kconv, Ly.kc, W.vconv, Ly.vc, r_p, Ly.r_clip, T, c.H, c.KV, c.D, c.d_rel,
                           c.qk_clip, c.rel_clip, c.eps, Ly.sliding ? nullptr : pos_p, c.alpha, c.n_floor, pos0,
@@ -2655,14 +2665,27 @@ void fast_token_launches(Model& M, Work& W, OutMode out_mode, int slot = 0) {
             k::prep_qkv_r_fp8_at(q_p, Ly.q_clip, W.kconv, Ly.kc8, W.vconv, Ly.vc8, r_p, Ly.r_clip, c.H, c.KV, c.D, c.d_rel,
                                  c.qk_clip, c.rel_clip, c.eps, W.pos, !Ly.sliding, c.alpha, c.n_floor, Ly.kv_cap,
                                  k_scale, v_scale, q16, g_s, Ly.sink16, W.xq, C, W.sink, Ly.page_table);
-            if (mma)
-                k::attn_decode_mma_fp8(q16, r_p, W.sink, Ly.kc8, Ly.vc8, ring, c.H, c.KV, W.pos, 0, ns,
+            if (mma) {
+                const int* attn_pt = Ly.page_table;
+                const int* attn_pos = W.pos;
+                if (Ly.bbox && !Ly.sliding) {
+                    k::quest_update_tokens_fp8(Ly.kc8, Ly.page_table, W.pos, 1, c.KV, c.D, 1.0f / k_scale, Ly.bbox, g_s);
+                    k::quest_select_pages(q16, HD, 1, c.H, c.KV, c.D, Ly.bbox, Ly.page_table, W.pos,
+                                          g_sparse_budget_pages, g_sparse_pt_d, g_sparse_pos_d, g_s);
+                    attn_pt = g_sparse_pt_d;
+                    attn_pos = g_sparse_pos_d;
+                }
+                k::attn_decode_mma_fp8(q16, r_p, W.sink, Ly.kc8, Ly.vc8, ring, c.H, c.KV, attn_pos, 0, ns,
                                        qk_scale / k_scale, 1.0f / v_scale, Ly.rel_proj, c.d_rel, extent, window, W.lg,
-                                       W.o, gate_p, W.x16, g_s, Ly.page_table);
-            else
+                                       W.o, gate_p, W.x16, g_s, attn_pt);
+            } else {
+                if (Ly.bbox && !Ly.sliding) {
+                    k::quest_update_tokens_fp8(Ly.kc8, Ly.page_table, W.pos, 1, c.KV, c.D, 1.0f / k_scale, Ly.bbox, g_s);
+                }
                 k::attn_decode_fp8_at(q_p, r_p, W.sink, Ly.kc8, Ly.vc8, Ly.sliding ? Ly.kv_cap : 0, c.H, c.KV, W.pos, P,
                                       qk_scale / k_scale, 1.0f / v_scale, Ly.rel_proj, c.d_rel, extent, window, W.lg,
                                       W.o, g_s, Ly.page_table);
+            }
         } else {
             k::prep_qkv_r_f16_at(q_p, Ly.q_clip, W.kconv, Ly.kc, W.vconv, Ly.vc, r_p, Ly.r_clip, c.H, c.KV, c.D, c.d_rel,
                                  c.qk_clip, c.rel_clip, c.eps, W.pos, !Ly.sliding, c.alpha, c.n_floor, Ly.kv_cap, q16,
@@ -3024,9 +3047,18 @@ void fast_block_launches(Model& M, Work& W, int T, OutMode out_mode, int slot = 
                                     c.KV, c.D, c.d_rel, c.qk_clip, c.rel_clip, c.eps, W.pos, !Ly.sliding, c.alpha,
                                     c.n_floor, Ly.kv_cap, k_scale, v_scale, q16, g_s, Ly.sink16, W.xq, C, W.sink,
                                     Ly.page_table);
-            k::attn_block_fp8(q16, r_p, r_ld, W.sink, Ly.kc8, Ly.vc8, ring, c.H, c.KV, W.pos, T, ns, qk_scale / k_scale,
+            const int* attn_pt = Ly.page_table;
+            const int* attn_pos = W.pos;
+            if (Ly.bbox && !Ly.sliding) {
+                k::quest_update_tokens_fp8(Ly.kc8, Ly.page_table, W.pos, T, c.KV, c.D, 1.0f / k_scale, Ly.bbox, g_s);
+                k::quest_select_pages(q16, HD, T, c.H, c.KV, c.D, Ly.bbox, Ly.page_table, W.pos,
+                                      g_sparse_budget_pages, g_sparse_pt_d, g_sparse_pos_d, g_s);
+                attn_pt = g_sparse_pt_d;
+                attn_pos = g_sparse_pos_d;
+            }
+            k::attn_block_fp8(q16, r_p, r_ld, W.sink, Ly.kc8, Ly.vc8, ring, c.H, c.KV, attn_pos, T, ns, qk_scale / k_scale,
                               1.0f / v_scale, Ly.rel_proj, c.d_rel, extent, window, W.lg, W.o, gate_p, gate_ld, nullptr,
-                              g_s, Ly.page_table);
+                              g_s, attn_pt);
         } else {
             k::prep_qkv_r_f16_block(q_p, q_ld, Ly.q_clip, W.kconv, Ly.kc, W.vconv, Ly.vc, r_p, r_ld, Ly.r_clip, T, c.H,
                                     c.KV, c.D, c.d_rel, c.qk_clip, c.rel_clip, c.eps, W.pos, !Ly.sliding, c.alpha,
@@ -3292,6 +3324,10 @@ void fast_slots_launches(Model& M, Work& W, int B, int tier, OutMode out_mode) {
                                     c.H, c.KV, c.D, c.d_rel, c.qk_clip, c.rel_clip, c.eps, W.pos, g_blk.slot_ids_d, pts,
                                     g_kv_max_pages, !Ly.sliding, c.alpha, c.n_floor, ring, k_scale, v_scale, q16, g_s,
                                     Ly.sink16, W.xq, C, W.sink);
+            if (Vi.bbox && !Ly.sliding) {
+                k::quest_update_tokens_fp8(Vi.kc8, pts, W.pos, B, c.KV, c.D, 1.0f / k_scale, Vi.bbox, g_s,
+                                           g_blk.slot_ids_d, g_kv_max_pages);
+            }
             k::attn_slots_fp8(q16, r_p, r_ld, W.sink, Vi.kc8, Vi.vc8, ring, c.H, c.KV, W.pos, g_blk.slot_ids_d, pts,
                               g_kv_max_pages, B, ns, qk_scale / k_scale, 1.0f / v_scale, Ly.rel_proj, c.d_rel, extent,
                               window, W.lg, W.o, gate_p, gate_ld, W.x16, g_s);
@@ -3431,11 +3467,22 @@ struct SampleCfg {   // temp <= 0: greedy
     double temp = 0, top_p = 1, min_p = 0;
     double pen_rep = 1.0, pen_freq = 0.0, pen_pres = 0.0;
     int top_k = 0, pen_last_n = 64;
+    uint64_t salt = 0;
     std::mt19937_64* rng = nullptr;
     bool has_penalties() const {
         return pen_last_n != 0 && (pen_rep != 1.0 || pen_freq != 0.0 || pen_pres != 0.0);
     }
 };
+int gumbel_pick(const std::vector<std::pair<int, double>>& dist, uint64_t salt, int pos) {
+    double best = -INFINITY;
+    int tok = dist.empty() ? 0 : dist[0].first;
+    for (const auto& e : dist) {
+        if (e.second <= 0.0) continue;
+        const double v = std::log(e.second) + (double) k::gumbel_noise(salt, pos, e.first);
+        if (v > best || (v == best && e.first < tok)) best = v, tok = e.first;
+    }
+    return tok;
+}
 // Apply llama.cpp / Maya repetition, frequency, and presence penalties over the last pen_last_n tokens
 void apply_penalties_row(float* row, int n_vocab, const std::vector<int>& hist, const std::vector<int>& extra,
                          const SampleCfg& sc) {
@@ -3656,43 +3703,68 @@ struct SpecCtl {
     }
 };
 
-// Exact full-vocab log-probabilities + top-k over row-strided FP32 logits [T][ld] (valid columns 0..V-1).
-// Reuses strata::ds4::{LogprobRow, LpStride, lse_merge, lp_before} so the math and wire format match ds4 / OpenAI.
+// Exact 2-stage Split-V (64 CTAs/row -> saturates all 82 SMs!) log-probabilities + top-k with fused softcap
+// and mapped pinned host buffers (zero H2D/D2H cudaMemcpyAsync staging).
 constexpr int kIk2LpThreads = 256;
+constexpr int kIk2LpSplits = 64;
+
+struct Ik2LpChunk {
+    float m;
+    float s;
+    int32_t tn;
+    int32_t pad;
+    float tv[strata::ds4::kTopLogprobs];
+    int32_t ti[strata::ds4::kTopLogprobs];
+};
 
 __global__ void __launch_bounds__(kIk2LpThreads)
-ik2_logprob_rows_kernel(const float* __restrict__ logits, int ld, int V,
-                        const int* __restrict__ ids, int k,
-                        strata::ds4::LogprobRow* __restrict__ out) {
-    __shared__ float sm[32], ss[32];
-    __shared__ int si[32];
-    __shared__ float lse_sh, wv_sh;
+ik2_logprob_splitv_stage1_kernel(const float* __restrict__ logits, int ld, int V, int k, float softcap_val,
+                                 Ik2LpChunk* __restrict__ parts) {
+    __shared__ float sm[8], ss[8];
+    __shared__ int si[8];
+    __shared__ float wv_sh;
     __shared__ int wi_sh;
-    const int t = blockIdx.x, tid = threadIdx.x, nt = blockDim.x, lane = tid & 31, w = tid >> 5, nw = nt >> 5;
+    const int sp = blockIdx.x, t = blockIdx.y;
+    const int tid = threadIdx.x, lane = tid & 31, w = tid >> 5, nw = kIk2LpThreads >> 5;
+    const int per4 = (((V + 3) >> 2) + kIk2LpSplits - 1) / kIk2LpSplits;
+    const int v0 = sp * per4 * 4;
+    const int v1 = min(V, v0 + per4 * 4);
     const float* l = logits + (size_t) t * ld;
+    auto eval = [&](float x) { return softcap_val > 0.0f ? (softcap_val * tanhf(x / softcap_val)) : x; };
+
     strata::ds4::LpStride st;
-    for (int v = tid; v < V; v += nt) st.push(l[v], v, k);
+    const bool aligned = (((uintptr_t) l & 15) == 0);
+    if (aligned && v0 < v1) {
+        int v = v0 + tid * 4;
+        for (; v + 3 < v1; v += kIk2LpThreads * 4) {
+            const float4 f = __ldg((const float4*) (l + v));
+            st.push(eval(f.x), v + 0, k);
+            st.push(eval(f.y), v + 1, k);
+            st.push(eval(f.z), v + 2, k);
+            st.push(eval(f.w), v + 3, k);
+        }
+        for (; v < v1; ++v) st.push(eval(__ldg(l + v)), v, k);
+    } else {
+        for (int v = v0 + tid; v < v1; v += kIk2LpThreads) st.push(eval(__ldg(l + v)), v, k);
+    }
+
     float m = st.m, s = st.s;
+#pragma unroll
     for (int o = 16; o > 0; o >>= 1)
         strata::ds4::lse_merge(m, s, __shfl_xor_sync(0xffffffffu, m, o), __shfl_xor_sync(0xffffffffu, s, o));
     if (lane == 0) sm[w] = m, ss[w] = s;
     __syncthreads();
+    Ik2LpChunk& dst = parts[(size_t) t * kIk2LpSplits + sp];
     if (tid == 0) {
         for (int i = 1; i < nw; ++i) strata::ds4::lse_merge(m, s, sm[i], ss[i]);
-        lse_sh = m == -INFINITY ? -INFINITY : m + logf(s);
-    }
-    __syncthreads();
-    const float lse = lse_sh;
-    strata::ds4::LogprobRow& o = out[t];
-    if (tid == 0) {
-        const int id = ids[t];
-        o.id = id;
-        o.lp = id >= 0 && id < V ? l[id] - lse : __int_as_float(0x7fc00000);
+        dst.m = m;
+        dst.s = s;
     }
     int n = 0, hp = 0;
     for (; n < k; ++n) {
         float bv = hp < st.tn ? st.tv[hp] : -INFINITY;
         int bi = hp < st.tn ? st.ti[hp] : 0x7fffffff;
+#pragma unroll
         for (int q = 16; q > 0; q >>= 1) {
             const float ov = __shfl_xor_sync(0xffffffffu, bv, q);
             const int oi = __shfl_xor_sync(0xffffffffu, bi, q);
@@ -3708,39 +3780,124 @@ ik2_logprob_rows_kernel(const float* __restrict__ logits, int ld, int V,
         __syncthreads();
         bv = wv_sh, bi = wi_sh;
         if (bi == 0x7fffffff) break;
-        if (tid == 0) o.top[n] = bi, o.top_lp[n] = bv - lse;
+        if (tid == 0) dst.tv[n] = bv, dst.ti[n] = bi;
         if (hp < st.tn && st.ti[hp] == bi) ++hp;
+    }
+    if (tid == 0) dst.tn = n;
+}
+
+__global__ void __launch_bounds__(kIk2LpSplits)
+ik2_logprob_splitv_stage2_kernel(const float* __restrict__ logits, int ld, int V,
+                                 const int* __restrict__ ids, int k, float softcap_val,
+                                 const Ik2LpChunk* __restrict__ parts,
+                                 strata::ds4::LogprobRow* __restrict__ out) {
+    __shared__ float sm[2], ss[2];
+    __shared__ int si[2];
+    __shared__ float lse_sh, wv_sh;
+    __shared__ int wi_sh;
+    const int t = blockIdx.x, tid = threadIdx.x, lane = tid & 31, w = tid >> 5;
+    const Ik2LpChunk& ch = parts[(size_t) t * kIk2LpSplits + tid];
+    float m = ch.m, s = ch.s;
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1)
+        strata::ds4::lse_merge(m, s, __shfl_xor_sync(0xffffffffu, m, o), __shfl_xor_sync(0xffffffffu, s, o));
+    if (lane == 0) sm[w] = m, ss[w] = s;
+    __syncthreads();
+    if (tid == 0) {
+        strata::ds4::lse_merge(m, s, sm[1], ss[1]);
+        lse_sh = m == -INFINITY ? -INFINITY : m + logf(s);
+    }
+    __syncthreads();
+    const float lse = lse_sh;
+    strata::ds4::LogprobRow& o = out[t];
+    if (tid == 0) {
+        const int id = ids[t];
+        o.id = id;
+        if (id >= 0 && id < V) {
+            float lv = __ldg(logits + (size_t) t * ld + id);
+            if (softcap_val > 0.0f) lv = softcap_val * tanhf(lv / softcap_val);
+            o.lp = lv - lse;
+        } else {
+            o.lp = __int_as_float(0x7fc00000);
+        }
+    }
+    const int tn = ch.tn;
+    int n = 0, hp = 0;
+    for (; n < k; ++n) {
+        float bv = hp < tn ? ch.tv[hp] : -INFINITY;
+        int bi = hp < tn ? ch.ti[hp] : 0x7fffffff;
+#pragma unroll
+        for (int q = 16; q > 0; q >>= 1) {
+            const float ov = __shfl_xor_sync(0xffffffffu, bv, q);
+            const int oi = __shfl_xor_sync(0xffffffffu, bi, q);
+            if (strata::ds4::lp_before(ov, oi, bv, bi)) bv = ov, bi = oi;
+        }
+        if (lane == 0) sm[w] = bv, si[w] = bi;
+        __syncthreads();
+        if (tid == 0) {
+            if (strata::ds4::lp_before(sm[1], si[1], bv, bi)) bv = sm[1], bi = si[1];
+            wv_sh = bv, wi_sh = bi;
+        }
+        __syncthreads();
+        bv = wv_sh, bi = wi_sh;
+        if (bi == 0x7fffffff) break;
+        if (tid == 0) o.top[n] = bi, o.top_lp[n] = bv - lse;
+        if (hp < tn && ch.ti[hp] == bi) ++hp;
     }
     if (tid == 0) o.n = n;
 }
 
-static void ik2_compute_logprobs_gpu(const float* logits_d, int ld, int V, int T,
-                                     const int* ids_h, int k,
-                                     strata::ds4::LogprobRow* out_h, cudaStream_t stream) {
-    if (T <= 0) return;
-    k = std::clamp(k, 0, strata::ds4::kTopLogprobs);
+struct Ik2LpScratch {
+    int cap = 0;
+    int* ids_h = nullptr;
+    int* ids_d = nullptr;
+    strata::ds4::LogprobRow* out_h = nullptr;
+    strata::ds4::LogprobRow* out_d = nullptr;
+    Ik2LpChunk* part_d = nullptr;
+};
+
+static Ik2LpScratch& ik2_lp_buf(int T) {
     int dev = 0;
     CU(cudaGetDevice(&dev));
-    struct LpScratch {
-        int cap = 0;
-        int* ids_d = nullptr;
-        strata::ds4::LogprobRow* out_d = nullptr;
-    };
-    static LpScratch sc[8];
-    LpScratch& buf = sc[dev & 7];
+    static Ik2LpScratch sc[8];
+    Ik2LpScratch& buf = sc[dev & 7];
     if (buf.cap < T) {
-        if (buf.ids_d) CU(cudaFree(buf.ids_d));
-        if (buf.out_d) CU(cudaFree(buf.out_d));
-        const int ncap = std::max(T, kBlockMax);
-        buf.ids_d = dalloc<int>((size_t) ncap);
-        buf.out_d = dalloc<strata::ds4::LogprobRow>((size_t) ncap);
+        if (buf.ids_h) CU(cudaFreeHost(buf.ids_h));
+        if (buf.out_h) CU(cudaFreeHost(buf.out_h));
+        if (buf.part_d) CU(cudaFree(buf.part_d));
+        const int ncap = std::max(T, kBlockMax * 4);
+        CU(cudaHostAlloc(&buf.ids_h, (size_t) ncap * sizeof(int), cudaHostAllocMapped));
+        CU(cudaHostGetDevicePointer(&buf.ids_d, buf.ids_h, 0));
+        CU(cudaHostAlloc(&buf.out_h, (size_t) ncap * sizeof(strata::ds4::LogprobRow), cudaHostAllocMapped));
+        CU(cudaHostGetDevicePointer(&buf.out_d, buf.out_h, 0));
+        buf.part_d = dalloc<Ik2LpChunk>((size_t) ncap * kIk2LpSplits);
         buf.cap = ncap;
     }
-    CU(cudaMemcpyAsync(buf.ids_d, ids_h, (size_t) T * sizeof(int), cudaMemcpyHostToDevice, stream));
-    ik2_logprob_rows_kernel<<<T, kIk2LpThreads, 0, stream>>>(logits_d, ld, V, buf.ids_d, k, buf.out_d);
+    return buf;
+}
+
+static Ik2LpScratch* ik2_launch_logprobs_gpu(const float* logits_d, int ld, int V, int T,
+                                             const int* ids_h, int k, float softcap_val, cudaStream_t stream) {
+    if (T <= 0) return nullptr;
+    k = std::clamp(k, 0, strata::ds4::kTopLogprobs);
+    Ik2LpScratch& buf = ik2_lp_buf(T);
+    std::memcpy(buf.ids_h, ids_h, (size_t) T * sizeof(int));
+    ik2_logprob_splitv_stage1_kernel<<<dim3(kIk2LpSplits, (unsigned) T), kIk2LpThreads, 0, stream>>>(
+        logits_d, ld, V, k, softcap_val, buf.part_d);
+    ik2_logprob_splitv_stage2_kernel<<<(unsigned) T, kIk2LpSplits, 0, stream>>>(
+        logits_d, ld, V, buf.ids_d, k, softcap_val, buf.part_d, buf.out_d);
     CU(cudaGetLastError());
-    CU(cudaMemcpyAsync(out_h, buf.out_d, (size_t) T * sizeof(strata::ds4::LogprobRow), cudaMemcpyDeviceToHost, stream));
+    return &buf;
+}
+
+static void ik2_compute_logprobs_gpu(const float* logits_d, int ld, int V, int T,
+                                     const int* ids_h, int k,
+                                     strata::ds4::LogprobRow* out_h, cudaStream_t stream,
+                                     float softcap_val = 0.0f) {
+    Ik2LpScratch* buf = ik2_launch_logprobs_gpu(logits_d, ld, V, T, ids_h, k, softcap_val, stream);
+    if (!buf) return;
     CU(cudaStreamSynchronize(stream));
+    std::memcpy(out_h, buf->out_h, (size_t) T * sizeof(strata::ds4::LogprobRow));
 }
 
 // One speculative step: the anchor (the last chosen token, not run yet) at position P, B - 1 drafts after it, the B
@@ -3756,9 +3913,18 @@ void spec_step(Model& M, ik2::draft::Drafter* drafter, int anchor, int P, int B,
     embed_row(M, anchor, raw, anchor_h);
     int dr[kBlockMax];
     static const bool pointmass_spec = getenv("IK2_SPEC_POINTMASS") && atoi(getenv("IK2_SPEC_POINTMASS"));
-    const bool use_dist_spec = (sc.temp > 0) && !pointmass_spec;
+    static const bool couple_spec = !(getenv("IK2_DRAFT_COUPLE") && !atoi(getenv("IK2_DRAFT_COUPLE")));
+    static const double couple_t = getenv("IK2_DRAFT_COUPLE_T") ? std::atof(getenv("IK2_DRAFT_COUPLE_T")) : 1.0;
+    const bool use_gumbel_couple = (sc.temp > 0) && couple_spec && !pointmass_spec;
+    const bool use_dist_spec = (sc.temp > 0) && !couple_spec && !pointmass_spec;
     std::vector<std::vector<std::pair<int, double>>> q_dists;
-    if (use_dist_spec) {
+    if (use_gumbel_couple) {
+        ik2::draft::Noise nz;
+        nz.salt = sc.salt;
+        nz.inv_temp = (float) (1.0 / (sc.temp * couple_t));
+        nz.cap = c.logit_cap;
+        ik2::draft::propose(drafter, anchor, anchor_h, P, nullptr, c.n_rows, c.n_vocab, dr, B - 1, &nz);
+    } else if (use_dist_spec) {
         q_dists.resize((size_t) (B - 1));
         auto pick_fn = [&](int t, const int* idx, const float* val, int cnt) -> int {
             if (cnt <= 0) {
@@ -3788,14 +3954,14 @@ void spec_step(Model& M, ik2::draft::Drafter* drafter, int anchor, int P, int B,
         for (int j = 0; j < n; ++j) next.push_back(dr[j]);
         next.push_back(g[n]);
     } else {
-        // Lossless speculative sampling (Leviathan et al. 2023):
-        //   - When use_dist_spec: accept d ~ q with min(1, p(d)/q(d)), else sample residual norm(max(0, p - q)).
-        //   - When pointmass_spec: q(d)=1 point-mass argmax fallback (accept with p(d), else sample p without d).
-        // Both preserve the target distribution p(x) identically.
+        // Lossless speculative sampling (0.0 KL):
+        //   - When use_gumbel_couple (default): Common Random Numbers Gumbel-Max over exact target distribution
+        //     (supports min_p, top_p, top_k, and penalties with 0 inner syncs in drafter CUDA Graph!).
+        //   - Fallbacks: Leviathan et al. (2023) residual sampling or point-mass sampling.
         fast_block(M, tk, B, P, OutMode::kCand, lo, nullptr, slot);
         for (int j = 0; j < B; ++j) {
             std::vector<std::pair<float, int>> cd;
-            if (!block_cands(M, j, cd)) {   // (more candidates than kept: the row's logits)
+            if (!block_cands(M, j, cd)) {
                 std::vector<float> row((size_t) c.n_vocab);
                 CU(cudaMemcpy(row.data(), dev_work(0).logits + (size_t) j * c.n_rows, (size_t) c.n_vocab * 4,
                               cudaMemcpyDeviceToHost));
@@ -3803,6 +3969,12 @@ void spec_step(Model& M, ik2::draft::Drafter* drafter, int anchor, int P, int B,
                 for (int v = 0; v < c.n_vocab; ++v) cd[v] = {row[v], v};
             }
             const auto dist = sample_dist(cd, sc);
+            if (use_gumbel_couple) {
+                const int tok = gumbel_pick(dist, sc.salt, P + j + 1);
+                next.push_back(tok);
+                if (j == B - 1 || tok != dr[j]) break;
+                continue;
+            }
             if (j == B - 1) {
                 next.push_back(sample_from(dist, *sc.rng));
                 break;
@@ -3850,20 +4022,25 @@ void spec_step(Model& M, ik2::draft::Drafter* drafter, int anchor, int P, int B,
             }
         }
     }
-    for (size_t j = 0; j + 1 < next.size(); ++j)   // (a stop among the accepted: it is the last)
+    for (size_t j = 0; j + 1 < next.size(); ++j)
         if (std::find(stops.begin(), stops.end(), next[j]) != stops.end()) {
             next.resize(j + 1);
             break;
         }
-    const int m = (int) next.size();   // (the anchor and next[0 .. m - 2] are kept: m positions)
+    const int m = (int) next.size();
+    Ik2LpScratch* lp_buf = nullptr;
     if (lp_k >= 0 && lp_out) {
-        if (sc.temp <= 0) k::softcap(dev_work(0).logits, (size_t) m * c.n_rows, c.logit_cap, g_s);
-        lp_out->resize((size_t) m);
-        ik2_compute_logprobs_gpu(dev_work(0).logits, c.n_rows, c.n_vocab, m, next.data(), lp_k, lp_out->data(), g_s);
+        lp_buf = ik2_launch_logprobs_gpu(dev_work(0).logits, c.n_rows, c.n_vocab, m, next.data(), lp_k,
+                                         sc.temp <= 0 ? c.logit_cap : 0.0f, g_s);
     }
     if (m < B) block_rollback(m, slot);
     ik2::draft::write_context(drafter, g_taps, g_taps_ld, 0, m, P);
     ik2::draft::set_f_rnn(drafter, g_taps, g_taps_ld, m - 1);
+    if (lp_buf && lp_out) {
+        lp_out->resize((size_t) m);
+        CU(cudaStreamSynchronize(g_s));
+        std::memcpy(lp_out->data(), lp_buf->out_h, (size_t) m * sizeof(strata::ds4::LogprobRow));
+    }
 }
 
 void forward(Model& M, const int* tok, int T, int pos0, bool all_logits, OutMode out_mode, const std::string& dump,
@@ -4970,6 +5147,10 @@ void embed_row(Model& M, int t, float* raw, float* out) {
 }  // namespace
 
 int main(int argc, char** argv) {
+#ifndef _WIN32
+    setenv("IK2_GROUP_MMA", "3", 0);
+    setenv("IK2_Q8_TILE", "1", 0);
+#endif
     std::string model, toks, dump, draft_path;
     int gen = 16, chunk = 2048, ctx = 262144, threads = 8, n_gpu = 1;
     bool serve = false, serve_maya = true;   // (--serve: Maya's engine protocol; --serve-ik2: the @-line one)
@@ -5505,6 +5686,18 @@ int main(int argc, char** argv) {
         }
     }
     // the visits of a token and their state (FP8 E4M3 or FP16 KV; sliding layers ring-buffered in both CLI and --serve)
+    g_sparse_kv = g_kv_fp8 && !g_kv_managed && n_gpu == 1 && getenv("IK2_SPARSE_KV") && std::atoi(getenv("IK2_SPARSE_KV")) != 0;
+    g_sparse_budget_pages = getenv("IK2_SPARSE_BUDGET_PAGES")
+                                ? std::clamp(std::atoi(getenv("IK2_SPARSE_BUDGET_PAGES")), 16, 2048)
+                                : 64;
+    if (g_sparse_kv) {
+        use_dev(0);
+        const int max_lp = std::max(2048, (ctx + k::kKvPageSize - 1) / k::kKvPageSize);
+        g_sparse_pt_d = dalloc<int>((size_t) max_lp);
+        g_sparse_pos_d = dalloc<int>((size_t) kBlockMax);
+        CU(cudaMemset(g_sparse_pt_d, 0, (size_t) max_lp * sizeof(int)));
+        CU(cudaMemset(g_sparse_pos_d, 0, (size_t) kBlockMax * sizeof(int)));
+    }
     if (g_parallel > 1) {
         use_dev(0);
         g_kv_max_pages = (ctx + k::kKvPageSize - 1) / k::kKvPageSize;
@@ -5526,6 +5719,11 @@ int main(int argc, char** argv) {
         if (g_kv_fp8) {
             Vi.kc8 = kv_alloc<uint8_t>(kv_rows * KD, Ly.sliding);
             Vi.vc8 = kv_alloc<uint8_t>(kv_rows * KD, Ly.sliding);
+            if (g_sparse_kv && !Ly.sliding) {
+                const size_t n_bbox_pages = (size_t) ((Vi.kv_cap + k::kKvPageSize - 1) / k::kKvPageSize);
+                Vi.bbox = dalloc<uint32_t>(n_bbox_pages * KD);
+                CU(cudaMemset(Vi.bbox, 0, n_bbox_pages * KD * sizeof(uint32_t)));
+            }
         } else {
             Vi.kc = kv_alloc<uint16_t>(kv_rows * KD, Ly.sliding);
             Vi.vc = kv_alloc<uint16_t>(kv_rows * KD, Ly.sliding);
@@ -5753,25 +5951,20 @@ int main(int argc, char** argv) {
     uint16_t* draft_head = M.out_w.f16;
     if (!draft_path.empty()) {
         if (n_gpu != 1) die("--draft: one GPU only so far");
-        if (!draft_head && M.out_w.q8) {   // (a Q8_0 head: an FP16 copy for the drafter's base logits and its fold)
-            const size_t n = (size_t) c.n_rows * c.C;
-            draft_head = dalloc<uint16_t>(n);
-            k::decode_q8p_f16(M.out_w.q8, M.out_w.q8d, n, draft_head, g_s);
-        }
-        if (!draft_head) die("--draft: the output head is neither FP16 nor planar Q8_0");
+        if (!draft_head && !M.out_w.q8) die("--draft: the output head is neither FP16 nor planar Q8_0");
         g_final_tap = c.n_pass == 1 ? 7 : 3;
+        const bool draft_kv8 = !(getenv("IK2_DRAFT_KV") && std::string(getenv("IK2_DRAFT_KV")) == "f16");
         const double t0 = now();
         try {
-            drafter = ik2::draft::load(draft_path, c.C, ctx, g_blas, g_s);
-            ik2::draft::fold(drafter, draft_head, c.n_rows);
+            drafter = ik2::draft::load(draft_path, c.C, ctx, g_blas, g_s, draft_kv8);
+            if (M.out_w.q8 && !draft_head) {
+                ik2::draft::fold_q8(drafter, M.out_w.q8, M.out_w.q8d, c.n_rows);
+                ik2::draft::set_head_q8(drafter, M.out_w.q8, M.out_w.q8d);
+            } else {
+                ik2::draft::fold(drafter, draft_head, c.n_rows);
+            }
         } catch (const std::exception& e) {
             die(e.what());
-        }
-        if (M.out_w.q8 && draft_head != M.out_w.f16) {   // (the FP16 copy was the fold's: the base logits from the blocks)
-            ik2::draft::set_head_q8(drafter, M.out_w.q8, M.out_w.q8d);
-            CU(cudaStreamSynchronize(g_s));
-            CU(cudaFree(draft_head));
-            draft_head = nullptr;
         }
         g_taps_ld = std::max(chunk, ik2::draft::kBlock);
         g_taps = dalloc<float>((size_t) (g_final_tap + 1) * g_taps_ld * c.C);
@@ -5782,7 +5975,9 @@ int main(int argc, char** argv) {
                 Vi.rec_x[i] = dalloc<float>((size_t) ik2::draft::kBlock * cc[i]);
             }
         }
-        std::printf("drafter: %s, %.2f GiB of VRAM, %.1f s\n", draft_path.c_str(),
+        std::printf("drafter: %s (%s, KV %s), %.2f GiB of VRAM, %.1f s\n", draft_path.c_str(),
+                    ik2::draft::matrices_q8(drafter) ? "Q8_0" : "BF16",
+                    ik2::draft::context_fp8(drafter) ? "FP8" : "FP16",
                     ik2::draft::bytes(drafter) / 1073741824.0, now() - t0);
     }
 
@@ -6327,9 +6522,17 @@ int main(int argc, char** argv) {
 
         auto parse_ints = [](const std::string& t) {
             std::vector<int> v;
+            v.reserve(t.size() / 5 + 1);
             for (const char* p = t.c_str(); *p;) {
                 if (*p == '-' && p[1] == 0) break;
-                v.push_back(std::atoi(p));
+                bool neg = false;
+                if (*p == '-') {
+                    neg = true;
+                    ++p;
+                }
+                int val = 0;
+                while ((unsigned) (*p - '0') < 10u) val = val * 10 + (*p++ - '0');
+                v.push_back(neg ? -val : val);
                 while (*p && *p != ',') ++p;
                 if (*p == ',') ++p;
             }
@@ -6338,6 +6541,12 @@ int main(int argc, char** argv) {
 
         struct Snap {
             int pos = -1;
+            std::vector<int> pages;
+            std::vector<int> hist;
+            std::vector<uint64_t> hist_sig;
+            std::vector<float> last_logits;
+            std::vector<uint8_t> draft_local;
+            bool draft_valid = false;
             std::vector<std::vector<float>> h;
             std::vector<std::vector<uint8_t>> kv_k, kv_v;
         };
@@ -6350,11 +6559,25 @@ int main(int argc, char** argv) {
             std::vector<float> last_logits;
             std::vector<Snap> snaps;
             int snap_next = 0;
+            uint8_t* draft_dev = nullptr;
+            int draft_pos = -1;
+            SpecCtl sctl;
+            int sctl_rid = -1;
         };
         const size_t kv_elem_b = g_kv_fp8 ? 1 : 2;
+        const size_t draft_local_b = drafter ? ik2::draft::local_context_bytes(drafter) : 0;
         const int snaps_per_slot = 4;
+        const int cfg_wmax = getenv("IK2_DRAFT_WIDTH") ? std::clamp(atoi(getenv("IK2_DRAFT_WIDTH")), 2, kBlockMax) : kBlockMax;
+        const bool cfg_adapt = !(getenv("IK2_DRAFT_ADAPT") && !atoi(getenv("IK2_DRAFT_ADAPT")));
         std::vector<Slot> slots((size_t) g_parallel);
+        use_dev(0);
         for (int s = 0; s < g_parallel; ++s) {
+            slots[s].sctl.wmax = cfg_wmax;
+            slots[s].sctl.adapt = cfg_adapt;
+            if (draft_local_b > 0) {
+                slots[s].draft_dev = dalloc<uint8_t>(draft_local_b);
+                CU(cudaMemsetAsync(slots[s].draft_dev, 0, draft_local_b, g_s));
+            }
             slots[s].snaps.resize((size_t) snaps_per_slot);
             for (auto& sn : slots[s].snaps) {
                 sn.kv_k.resize(M.V.size());
@@ -6375,10 +6598,53 @@ int main(int argc, char** argv) {
         std::vector<int> free_pages;
         free_pages.reserve((size_t) g_kv_total_pages);
         for (int p = g_kv_total_pages - 1; p >= 0; --p) free_pages.push_back(p);
+        std::vector<int> page_ref((size_t) g_kv_total_pages, 0);
 
-        int draft_slot = -1, draft_pos = 0;
+        int active_draft_slot = -1;
+        std::vector<int> draft_global_hist;
         uint64_t lru_clock = 0;
         double t_exp = 0;
+
+        auto retain_page = [&](int p) {
+            if (p >= 0 && p < g_kv_total_pages) ++page_ref[(size_t) p];
+        };
+        auto release_page = [&](int p) {
+            if (p >= 0 && p < g_kv_total_pages) {
+                if (--page_ref[(size_t) p] == 0) free_pages.push_back(p);
+            }
+        };
+        auto clear_snap = [&](Snap& sn) {
+            if (sn.pos >= 0) {
+                for (int p : sn.pages) release_page(p);
+                sn.pages.clear();
+                sn.hist.clear();
+                sn.hist_sig.clear();
+                sn.last_logits.clear();
+                sn.draft_valid = false;
+                sn.pos = -1;
+            }
+        };
+        auto activate_slot_drafter = [&](int sl) {
+            if (!drafter || sl < 0 || active_draft_slot == sl) return;
+            use_dev(0);
+            if (active_draft_slot >= 0 && slots[active_draft_slot].draft_pos >= 0 && slots[active_draft_slot].draft_dev) {
+                ik2::draft::copy_local_device(drafter, slots[active_draft_slot].draft_dev, true);
+            }
+            if (slots[sl].draft_pos > 0 && slots[sl].draft_dev) {
+                ik2::draft::copy_local_device(drafter, slots[sl].draft_dev, false);
+            }
+            active_draft_slot = sl;
+        };
+        auto draft_prefix_matches = [&](const std::vector<int>& ids, int n) -> bool {
+            return n >= 0 && (int) draft_global_hist.size() >= n &&
+                   (int) ids.size() >= n && std::equal(ids.begin(), ids.begin() + n, draft_global_hist.begin());
+        };
+        auto any_other_busy_drafter = [&](int exclude_s, int min_pos) -> bool {
+            for (int s = 0; s < g_parallel; ++s) {
+                if (s != exclude_s && slots[s].busy && slots[s].draft_pos > min_pos) return true;
+            }
+            return false;
+        };
 
         auto sync_slot_pt = [&](int s) {
             if (!g_kv_pt_d || slots[s].pages.empty()) return;
@@ -6390,7 +6656,7 @@ int main(int argc, char** argv) {
             const int keep_pages = keep_tokens > 0 ? (keep_tokens + k::kKvPageSize - 1) / k::kKvPageSize : 0;
             bool changed = false;
             while ((int) slots[s].pages.size() > keep_pages) {
-                free_pages.push_back(slots[s].pages.back());
+                release_page(slots[s].pages.back());
                 slots[s].pages.pop_back();
                 changed = true;
             }
@@ -6432,8 +6698,14 @@ int main(int argc, char** argv) {
             }
             for (auto& D : g_dev) CU(cudaStreamSynchronize(D.s));
         };
+        auto slot_holds_any_pages = [&](int s) -> bool {
+            if (!slots[s].pages.empty()) return true;
+            for (const auto& sn : slots[s].snaps)
+                if (sn.pos >= 0 && !sn.pages.empty()) return true;
+            return false;
+        };
         auto reset_slot = [&](int s) {
-            for (auto& sn : slots[s].snaps) sn.pos = -1;
+            for (auto& sn : slots[s].snaps) clear_snap(sn);
             for (int vis = 0; vis < (int) M.V.size(); ++vis) {
                 Layer& Ly = bind_visit(M, vis, s);
                 use_dev(Ly.dev);
@@ -6446,31 +6718,143 @@ int main(int argc, char** argv) {
             slots[s].hist_sig.clear();
             slots[s].last_logits.clear();
             trim_slot_pages(s, 0);
-            if (draft_slot == s) draft_slot = -1;
+            slots[s].draft_pos = -1;
+            if (active_draft_slot == s) active_draft_slot = -1;
         };
         auto evict_idle_slot = [&](int exclude_slot) -> bool {
             int victim = -1;
             for (int s = 0; s < g_parallel; ++s) {
-                if (s == exclude_slot || slots[s].busy || slots[s].pages.empty()) continue;
+                if (s == exclude_slot || slots[s].busy || !slot_holds_any_pages(s)) continue;
                 if (victim < 0 || slots[s].last_used < slots[victim].last_used) victim = s;
             }
             if (victim < 0) return false;
             reset_slot(victim);
             return true;
         };
-        auto ensure_slot_pages = [&](int s, int max_pos_inclusive) -> bool {
-            if (max_pos_inclusive < 0) return true;
-            const int need = (max_pos_inclusive >> k::kKvPageShift) + 1;
-            if (need > g_kv_max_pages) return false;
-            bool added = false;
-            while ((int) slots[s].pages.size() < need) {
-                if (free_pages.empty() && !evict_idle_slot(s)) return false;
-                slots[s].pages.push_back(free_pages.back());
-                free_pages.pop_back();
-                added = true;
+        auto alloc_fresh_page = [&](int exclude_slot) -> int {
+            while (free_pages.empty() && evict_idle_slot(exclude_slot)) {}
+            if (free_pages.empty()) {
+                for (int s = 0; s < g_parallel && free_pages.empty(); ++s) {
+                    if (s == exclude_slot) continue;
+                    for (auto& sn : slots[s].snaps) {
+                        if (sn.pos >= 0) {
+                            clear_snap(sn);
+                            if (!free_pages.empty()) break;
+                        }
+                    }
+                }
             }
-            if (added) sync_slot_pt(s);
+            if (free_pages.empty()) return -1;
+            const int p = free_pages.back();
+            free_pages.pop_back();
+            page_ref[(size_t) p] = 1;
+            return p;
+        };
+        auto cow_page = [&](int s, int lp) -> bool {
+            if (lp < 0 || lp >= (int) slots[s].pages.size()) return false;
+            const int old_p = slots[s].pages[(size_t) lp];
+            if (page_ref[(size_t) old_p] <= 1) return true;
+            const int new_p = alloc_fresh_page(s);
+            if (new_p < 0) return false;
+            const size_t page_b = (size_t) k::kKvPageSize * KD * kv_elem_b;
+            for (int vis = 0; vis < (int) M.V.size(); ++vis) {
+                Visit& Vi = M.V[vis];
+                if (M.L[Vi.l].sliding) continue;
+                use_dev(M.L[Vi.l].dev);
+                uint8_t* bk = g_kv_fp8 ? Vi.kc8 : (uint8_t*) Vi.kc;
+                uint8_t* bv = g_kv_fp8 ? Vi.vc8 : (uint8_t*) Vi.vc;
+                CU(cudaMemcpyAsync(bk + (size_t) new_p * page_b, bk + (size_t) old_p * page_b, page_b,
+                                   cudaMemcpyDeviceToDevice, g_s));
+                CU(cudaMemcpyAsync(bv + (size_t) new_p * page_b, bv + (size_t) old_p * page_b, page_b,
+                                   cudaMemcpyDeviceToDevice, g_s));
+                if (Vi.bbox) {
+                    CU(cudaMemcpyAsync(Vi.bbox + (size_t) new_p * KD, Vi.bbox + (size_t) old_p * KD,
+                                       (size_t) KD * sizeof(uint32_t), cudaMemcpyDeviceToDevice, g_s));
+                }
+            }
+            use_dev(0);
+            release_page(old_p);
+            slots[s].pages[(size_t) lp] = new_p;
             return true;
+        };
+        auto ensure_slot_writable = [&](int s, int write_pos0, int write_pos1) -> bool {
+            if (write_pos1 < 0) return true;
+            const int need = (write_pos1 >> k::kKvPageShift) + 1;
+            if (need > g_kv_max_pages) return false;
+            bool changed = false;
+            while ((int) slots[s].pages.size() < need) {
+                const int p = alloc_fresh_page(s);
+                if (p < 0) {
+                    if (changed) sync_slot_pt(s);
+                    return false;
+                }
+                slots[s].pages.push_back(p);
+                changed = true;
+            }
+            const int lp0 = std::max(0, write_pos0) >> k::kKvPageShift;
+            const int lp1 = write_pos1 >> k::kKvPageShift;
+            for (int lp = lp0; lp <= lp1; ++lp) {
+                if (page_ref[(size_t) slots[s].pages[(size_t) lp]] > 1) {
+                    if (!cow_page(s, lp)) {
+                        if (changed) sync_slot_pt(s);
+                        return false;
+                    }
+                    changed = true;
+                }
+            }
+            if (changed) sync_slot_pt(s);
+            return true;
+        };
+        auto save_slot_snap = [&](int s, const std::vector<float>& lo) {
+            Slot& sl = slots[s];
+            Snap& sn = sl.snaps[(size_t) sl.snap_next];
+            sl.snap_next = (sl.snap_next + 1) % (int) sl.snaps.size();
+            clear_snap(sn);
+            sn.pos = (int) sl.hist.size();
+            sn.hist = sl.hist;
+            sn.hist_sig = sl.hist_sig;
+            sn.last_logits = lo;
+            const int keep_pages = sn.pos > 0 ? (sn.pos + k::kKvPageSize - 1) / k::kKvPageSize : 0;
+            sn.pages.assign(sl.pages.begin(), sl.pages.begin() + std::min<int>(keep_pages, (int) sl.pages.size()));
+            for (int p : sn.pages) retain_page(p);
+            snap_copy(s, sn, true);
+            if (drafter && sl.draft_pos == sn.pos && draft_local_b > 0) {
+                activate_slot_drafter(s);
+                sn.draft_local.resize(draft_local_b);
+                ik2::draft::save_local_context(drafter, sn.draft_local.data());
+                sn.draft_valid = true;
+            }
+        };
+        auto restore_snap_to_slot = [&](int dst_s, int src_s, int snap_i, int req_len) -> int {
+            Snap& src_sn = slots[src_s].snaps[(size_t) snap_i];
+            const int sp = src_sn.pos;
+            snap_copy(dst_s, src_sn, false);
+            Slot& dst = slots[dst_s];
+            for (int p : dst.pages) release_page(p);
+            dst.pages = src_sn.pages;
+            for (int p : dst.pages) retain_page(p);
+            sync_slot_pt(dst_s);
+            dst.hist = src_sn.hist;
+            dst.hist_sig = src_sn.hist_sig;
+            if (sp == req_len && !src_sn.last_logits.empty()) dst.last_logits = src_sn.last_logits;
+            else dst.last_logits.clear();
+            if (drafter && src_sn.draft_valid && src_sn.draft_local.size() == draft_local_b &&
+                draft_prefix_matches(src_sn.hist, sp)) {
+                if (active_draft_slot == dst_s) active_draft_slot = -1;
+                use_dev(0);
+                CU(cudaMemcpyAsync(dst.draft_dev, src_sn.draft_local.data(), draft_local_b, cudaMemcpyHostToDevice, g_s));
+                dst.draft_pos = sp;
+            } else {
+                if (active_draft_slot == dst_s) active_draft_slot = -1;
+                dst.draft_pos = -1;
+            }
+            if (dst_s == src_s) {
+                for (int i = 0; i < (int) dst.snaps.size(); ++i)
+                    if (i != snap_i && dst.snaps[(size_t) i].pos > sp) clear_snap(dst.snaps[(size_t) i]);
+            } else {
+                for (auto& sn : dst.snaps) clear_snap(sn);
+            }
+            return sp;
         };
 
         std::printf("INFO engine=ik2 engine_kind=ik2 model=Inkling-2 kv=%s ctx=%d gpus=%d resident=%d parallel=%d logprobs=%d\n",
@@ -6530,6 +6914,7 @@ int main(int argc, char** argv) {
             std::vector<uint64_t> sig;
             Pictures pics;
             std::mt19937_64 rng;
+            uint64_t salt = 0;
             bool prefilling = true;
             int prefill_pos = 0;
             int cached = 0;
@@ -6546,6 +6931,7 @@ int main(int argc, char** argv) {
                 SampleCfg s;
                 s.temp = temp, s.top_p = top_p, s.min_p = min_p, s.top_k = top_k;
                 s.pen_rep = pen_rep, s.pen_freq = pen_freq, s.pen_pres = pen_pres, s.pen_last_n = pen_last_n;
+                s.salt = salt;
                 s.rng = &rng;
                 return s;
             }
@@ -6627,6 +7013,29 @@ int main(int argc, char** argv) {
                 quit_req = true;
                 return;
             }
+            if (cmd == "DRAFT_CAL") {
+                std::string vals_s;
+                in >> vals_s;
+                std::vector<float> vals;
+                for (const char* p = vals_s.c_str(); *p;) {
+                    char* endp = nullptr;
+                    const float v = std::strtof(p, &endp);
+                    if (endp == p) break;
+                    vals.push_back(v);
+                    p = endp;
+                    if (*p == ',') ++p;
+                }
+                if (drafter && vals.size() >= 19) {
+                    ik2::draft::set_calibration(drafter, vals.data(), 16, vals[16], vals[17], vals[18]);
+                    active_draft_slot = -1;
+                    draft_global_hist.clear();
+                    for (int s = 0; s < g_parallel; ++s) reset_slot(s);
+                    CU(cudaStreamSynchronize(g_s));
+                }
+                std::printf("OK DRAFT_CAL\n");
+                std::fflush(stdout);
+                return;
+            }
             const bool geni = (cmd == "GENI");
             if (cmd != "GEN" && !geni) return;
             auto rq = std::make_unique<Req>();
@@ -6678,6 +7087,7 @@ int main(int argc, char** argv) {
             }
             rq->rng.seed(rq->seed >= 0 ? (uint64_t) rq->seed
                                        : (1234ULL ^ ((uint64_t) rq->rid * 0x9e3779b97f4a7c15ULL)));
+            rq->salt = rq->rng();
             waiting.push_back(std::move(rq));
         };
 
@@ -6697,28 +7107,31 @@ int main(int argc, char** argv) {
             }
         };
 
-        // Compute reusable prefix length and matching snapshot index (-2 = exact match, -1 = reset, >=0 = snap idx)
-        auto match_slot = [&](int s, const Req& r, int& snap_idx) -> int {
-            const Slot& sl = slots[s];
+        auto common_prefix_len = [](const std::vector<int>& a, const std::vector<uint64_t>& asig,
+                                    const std::vector<int>& b, const std::vector<uint64_t>& bsig) -> int {
             size_t L = 0;
-            auto hsig = [&](size_t i) { return i < sl.hist_sig.size() ? sl.hist_sig[i] : (uint64_t) 0; };
-            while (L < sl.hist.size() && L < r.ids.size() && sl.hist[L] == r.ids[L] && hsig(L) == r.sig[L]) ++L;
-            if (L > 0 && L == sl.hist.size() && L < r.ids.size()) {
-                snap_idx = -3;   // pure append on top of current slot state
-                return (int) L;
+            const size_t lim = std::min(a.size(), b.size());
+            while (L < lim && a[L] == b[L] &&
+                   (L < asig.size() ? asig[L] : (uint64_t) 0) == (L < bsig.size() ? bsig[L] : (uint64_t) 0)) {
+                ++L;
             }
-            if (L > 0 && L == sl.hist.size() && L == r.ids.size() && !sl.last_logits.empty()) {
-                snap_idx = -2;   // exact prompt hit with cached logits
-                return (int) L;
+            return (int) L;
+        };
+
+        // Compute direct idle-slot reuse (-2 = exact match, -3 = pure append, -1 = none)
+        auto match_idle_direct = [&](int s, const Req& r, int& mode) -> int {
+            const Slot& sl = slots[s];
+            const int L = common_prefix_len(sl.hist, sl.hist_sig, r.ids, r.sig);
+            if (L > 0 && L == (int) sl.hist.size() && L < (int) r.ids.size()) {
+                mode = -3;
+                return L;
             }
-            int best = -1;
-            for (int i = 0; i < (int) sl.snaps.size(); ++i) {
-                if (sl.snaps[i].pos >= 0 && sl.snaps[i].pos <= (int) L && sl.snaps[i].pos < (int) r.ids.size() &&
-                    (best < 0 || sl.snaps[i].pos > sl.snaps[best].pos))
-                    best = i;
+            if (L > 0 && L == (int) sl.hist.size() && L == (int) r.ids.size() && !sl.last_logits.empty()) {
+                mode = -2;
+                return L;
             }
-            snap_idx = best;
-            return best >= 0 ? sl.snaps[best].pos : 0;
+            mode = -1;
+            return 0;
         };
 
         auto try_admit = [&]() {
@@ -6732,27 +7145,64 @@ int main(int argc, char** argv) {
                     continue;
                 }
                 const Req& cand = *waiting.front();
-                int best_s = -1, best_reuse = -1, best_snap = -1;
+                int best_s = -1, best_reuse = -1, best_mode = -1, best_src_s = -1, best_snap_i = -1;
                 for (int s = 0; s < g_parallel; ++s) {
                     if (slots[s].busy) continue;
-                    int sn = -1;
-                    const int reuse = match_slot(s, cand, sn);
-                    if (best_s < 0 || reuse > best_reuse ||
-                        (reuse == best_reuse && slots[s].last_used < slots[best_s].last_used)) {
-                        best_s = s, best_reuse = reuse, best_snap = sn;
+                    int dm = -1;
+                    const int dr = match_idle_direct(s, cand, dm);
+                    if (best_s < 0 || dr > best_reuse ||
+                        (dr == best_reuse && slots[s].last_used < slots[best_s].last_used)) {
+                        best_s = s, best_reuse = dr, best_mode = dm, best_src_s = s, best_snap_i = -1;
                     }
                 }
                 if (best_s < 0) break;   // all slots busy
 
-                // Backpressure check: ensure enough pages exist (free + reclaimable idle) for prompt + 1 decode page.
-                const int prompt_pages = ((int) cand.ids.size() + k::kKvPageSize - 1) / k::kKvPageSize;
-                const int need_pages = active.empty() ? prompt_pages : std::min(g_kv_max_pages, prompt_pages + 1);
-                const int reuse_pages = best_reuse > 0 ? (best_reuse + k::kKvPageSize - 1) / k::kKvPageSize : 0;
-                int avail = (int) free_pages.size() + std::max(0, (int) slots[best_s].pages.size() - reuse_pages);
-                for (int s = 0; s < g_parallel; ++s) {
-                    if (s != best_s && !slots[s].busy) avail += (int) slots[s].pages.size();
+                // Search snaps across ALL slots (including busy slots!) for zero-copy CoW prefix/exact cloning
+                for (int src_s = 0; src_s < g_parallel; ++src_s) {
+                    const Slot& src = slots[src_s];
+                    for (int i = 0; i < (int) src.snaps.size(); ++i) {
+                        const Snap& sn = src.snaps[(size_t) i];
+                        if (sn.pos <= 0 || sn.pos > (int) cand.ids.size()) continue;
+                        if (sn.pos == (int) cand.ids.size() && sn.last_logits.empty()) continue;
+                        const int L = common_prefix_len(sn.hist, sn.hist_sig, cand.ids, cand.sig);
+                        if (L < sn.pos) continue;
+                        if (sn.pos > best_reuse || (sn.pos == best_reuse && best_mode == -1)) {
+                            best_reuse = sn.pos;
+                            best_mode = 0;
+                            best_src_s = src_s;
+                            best_snap_i = i;
+                            if (!slots[src_s].busy) best_s = src_s;
+                        }
+                    }
                 }
-                if (avail < std::max(0, need_pages - reuse_pages)) {
+
+                // Prefill coalescing: if an in-flight prefill shares >= 256 more tokens than any saved snap,
+                // wait for that prefill to save its Snap so we clone it in 0.0 ms with 0 duplicate KV pages!
+                bool wait_inflight_pf = false;
+                for (const auto& ar : active) {
+                    if (!ar->done && ar->prefilling) {
+                        const int Lc = common_prefix_len(ar->ids, ar->sig, cand.ids, cand.sig);
+                        if (Lc >= std::max(best_reuse + k::kKvPageSize, k::kKvPageSize) &&
+                            (Lc < (int) ar->ids.size() || Lc == (int) cand.ids.size())) {
+                            wait_inflight_pf = true;
+                            break;
+                        }
+                    }
+                }
+                if (wait_inflight_pf) break;
+
+                // CoW-aware backpressure check: full shared pages [0 .. best_reuse / 256 - 1] need 0 new pages;
+                // only uncached suffix pages + at most 1 CoW tail page + 1 decode page are required!
+                const int prompt_pages = ((int) cand.ids.size() + k::kKvPageSize - 1) / k::kKvPageSize;
+                const int full_shared_pages = best_reuse > 0 ? (best_reuse / k::kKvPageSize) : 0;
+                const int new_pages_needed = std::max(0, prompt_pages - full_shared_pages) + (active.empty() ? 0 : 1);
+                int avail = (int) free_pages.size();
+                for (int s = 0; s < g_parallel; ++s) {
+                    if (slots[s].busy) continue;
+                    for (int p : slots[s].pages)
+                        if (page_ref[(size_t) p] == 1) ++avail;
+                }
+                if (avail < new_pages_needed) {
                     if (!active.empty()) break;   // wait for an active request to free pages
                     auto rq = std::move(waiting.front());
                     waiting.pop_front();
@@ -6770,46 +7220,41 @@ int main(int argc, char** argv) {
                 sl.busy = true;
 
                 int L = best_reuse;
-                if (best_snap == -2) {
-                    // Exact prompt cache hit with valid last_logits
-                } else if (best_snap == -3) {
+                if (best_mode == -2) {
+                    // Exact prompt cache hit on idle best_s with valid last_logits
+                    if (!(drafter && sl.draft_pos == L && draft_prefix_matches(rq->ids, L))) {
+                        if (active_draft_slot == best_s) active_draft_slot = -1;
+                        sl.draft_pos = -1;
+                    }
+                } else if (best_mode == -3) {
                     // Pure append on top of sl.hist (L == sl.hist.size() < rq->ids.size())
                     sl.last_logits.clear();
-                } else if (best_snap >= 0) {
-                    const int sp = sl.snaps[best_snap].pos;
-                    snap_copy(best_s, sl.snaps[best_snap], false);
-                    for (auto& sn : sl.snaps)
-                        if (sn.pos > sp) sn.pos = -1;
-                    sl.hist.resize((size_t) sp);
-                    if (sl.hist_sig.size() > (size_t) sp) sl.hist_sig.resize((size_t) sp);
-                    sl.last_logits.clear();
-                    trim_slot_pages(best_s, sp);
-                    L = sp;
+                    if (!(drafter && sl.draft_pos == L && draft_prefix_matches(rq->ids, L))) {
+                        if (active_draft_slot == best_s) active_draft_slot = -1;
+                        sl.draft_pos = -1;
+                    }
+                } else if (best_mode == 0 && best_snap_i >= 0) {
+                    L = restore_snap_to_slot(best_s, best_src_s, best_snap_i, (int) rq->ids.size());
                 } else {
                     reset_slot(best_s);
                     L = 0;
+                    if (drafter && !any_other_busy_drafter(best_s, 0)) {
+                        draft_global_hist.clear();
+                        sl.draft_pos = 0;
+                    }
                 }
 
                 rq->cached = L;
                 rq->prefill_pos = L;
-                if (drafter) {
-                    if (L == 0 && active.empty()) {
-                        draft_slot = best_s;
-                        draft_pos = 0;
-                    } else if (draft_slot == best_s && L > 0 && draft_pos >= L && (draft_pos - L) <= 1024 &&
-                               L < (int) rq->ids.size()) {
-                        draft_pos = L;
-                    } else if (draft_slot == best_s) {
-                        draft_slot = -1;
+                if (L < (int) rq->ids.size()) {
+                    if (!ensure_slot_writable(best_s, L, (int) rq->ids.size() - 1)) {
+                        reset_slot(best_s);
+                        sl.busy = false;
+                        std::printf("ERR %d failed to allocate KV pages\nDONE %d 0 %zu 0 0 cancel 0 0 0\n",
+                                    rq->rid, rq->rid, rq->ids.size());
+                        std::fflush(stdout);
+                        continue;
                     }
-                }
-                if (!ensure_slot_pages(best_s, (int) rq->ids.size() - 1)) {
-                    reset_slot(best_s);
-                    sl.busy = false;
-                    std::printf("ERR %d failed to allocate KV pages\nDONE %d 0 %zu 0 0 cancel 0 0 0\n",
-                                rq->rid, rq->rid, rq->ids.size());
-                    std::fflush(stdout);
-                    continue;
                 }
 
                 if (L == (int) rq->ids.size()) {
@@ -6820,6 +7265,10 @@ int main(int argc, char** argv) {
                         continue;
                     }
                     rq->pending_tok = pick_row(sl.last_logits.data(), *rq);
+                    if (rq->lp_k >= 0) {
+                        rq->pending_lp = compute_host_lp_r(sl.last_logits.data(), rq->pending_tok, *rq);
+                        rq->has_pending_lp = true;
+                    }
                     rq->emitted = false;
                 } else {
                     rq->prefilling = true;
@@ -6830,9 +7279,8 @@ int main(int argc, char** argv) {
 
         const bool use_cand = !(getenv("IK2_CAND") && !std::atoi(getenv("IK2_CAND")));
         const int slots_check = getenv("IK2_SLOTS_CHECK") ? std::atoi(getenv("IK2_SLOTS_CHECK")) : 0;
+        const bool multi_spec = !(getenv("IK2_MULTI_SPEC") && !std::atoi(getenv("IK2_MULTI_SPEC")));
         int slots_checked = 0;
-        SpecCtl sctl;
-        int sctl_rid = -1;
         const bool spec_on = drafter && g_fast && g_block;
         const int draft_cap = drafter ? ik2::draft::max_cap(drafter) : 0;
         // IK2_DRAFT_MAX_P: disable speculation at or above this context length (default: drafter's global KV cap,
@@ -6840,8 +7288,6 @@ int main(int argc, char** argv) {
         const int draft_max_p = drafter
             ? (getenv("IK2_DRAFT_MAX_P") ? std::max(0, atoi(getenv("IK2_DRAFT_MAX_P"))) : draft_cap)
             : 0;
-        sctl.wmax = getenv("IK2_DRAFT_WIDTH") ? std::clamp(atoi(getenv("IK2_DRAFT_WIDTH")), 2, kBlockMax) : kBlockMax;
-        sctl.adapt = !(getenv("IK2_DRAFT_ADAPT") && !atoi(getenv("IK2_DRAFT_ADAPT")));
         int pf_rr = 0;
 
         while (true) {
@@ -6899,12 +7345,14 @@ int main(int argc, char** argv) {
                 }
                 if (pf_req) {
                     Req& r = *pf_req;
+                    Slot& sl = slots[r.slot];
                     const int p0 = r.prefill_pos;
                     const int n = std::min(chunk, (int) r.ids.size() - p0);
                     const bool last_c = (p0 + n == (int) r.ids.size());
                     const int total_end = (int) r.ids.size();
-                    const bool want_draft = drafter && draft_slot == r.slot && draft_pos == p0 &&
-                                            total_end < draft_max_p &&
+                    const bool can_draft_pf = drafter && sl.draft_pos == p0 && total_end < draft_max_p &&
+                                              !any_other_busy_drafter(r.slot, p0);
+                    const bool want_draft = can_draft_pf &&
                                             (last_c || total_end - (p0 + n) < ik2::draft::max_cap(drafter));
                     std::vector<float> lo;
                     if (!r.emb_path.empty()) std::swap(g_img, r.pics);
@@ -6913,15 +7361,19 @@ int main(int argc, char** argv) {
                             std::string(), lo, nullptr, t_exp, r.slot);
                     g_taps_active = true;
                     if (!r.emb_path.empty()) std::swap(g_img, r.pics);
-                    if (drafter && draft_slot == r.slot) {
-                        if (draft_pos == p0) {
+                    if (drafter && sl.draft_pos >= 0) {
+                        if (can_draft_pf) {
+                            activate_slot_drafter(r.slot);
                             if (want_draft) {
                                 ik2::draft::write_context(drafter, g_taps, g_taps_ld, 0, n, p0, total_end);
                                 if (last_c) ik2::draft::set_f_rnn(drafter, g_taps, g_taps_ld, n - 1);
                             }
-                            draft_pos = p0 + n;
+                            sl.draft_pos = p0 + n;
+                            draft_global_hist.resize((size_t) p0);
+                            draft_global_hist.insert(draft_global_hist.end(), r.ids.begin() + p0, r.ids.begin() + p0 + n);
                         } else {
-                            draft_slot = -1;
+                            if (active_draft_slot == r.slot) active_draft_slot = -1;
+                            sl.draft_pos = -1;
                         }
                     }
                     r.prefill_pos = p0 + n;
@@ -6932,14 +7384,10 @@ int main(int argc, char** argv) {
                         std::fflush(stdout);
                     }
                     if (last_c) {
-                        Slot& sl = slots[r.slot];
                         sl.hist = r.ids;
                         sl.hist_sig = r.sig;
                         sl.last_logits = lo;
-                        Snap& sn = sl.snaps[sl.snap_next];
-                        sl.snap_next = (sl.snap_next + 1) % (int) sl.snaps.size();
-                        sn.pos = (int) sl.hist.size();
-                        snap_copy(r.slot, sn, true);
+                        save_slot_snap(r.slot, lo);
                         r.t1 = now();
                         r.prefilling = false;
                         if (r.max_new == 0) {
@@ -6988,14 +7436,14 @@ int main(int argc, char** argv) {
             }
             if (flushed) std::fflush(stdout);
 
-            // 3) Advance decoding requests (solo path with optional DSpark, or CUDA-graphed batched fast_slots)
+            // 3) Advance decoding requests (per-slot DSpark speculative decode + CUDA-graphed batched fast_slots)
             if (!dec.empty()) {
-                // Ensure KV pages for all decoding requests
+                // Ensure writable KV pages (CoW on first divergence) for all decoding requests
                 std::vector<Req*> dec_ok;
                 dec_ok.reserve(dec.size());
                 for (Req* rp : dec) {
                     const int P = (int) slots[rp->slot].hist.size();
-                    if (!ensure_slot_pages(rp->slot, P)) {
+                    if (!ensure_slot_writable(rp->slot, P, P)) {
                         std::printf("NOTE maya-ik2: rid %d stopped early: paged KV pool full (%d pages)\n",
                                     rp->rid, g_kv_total_pages);
                         std::fflush(stdout);
@@ -7004,100 +7452,130 @@ int main(int argc, char** argv) {
                     }
                     dec_ok.push_back(rp);
                 }
-                if (dec_ok.size() == 1) {
-                    Req& r = *dec_ok[0];
-                    const int sl = r.slot;
-                    const int P = (int) slots[sl].hist.size();
-                    slots[sl].last_logits.clear();
+
+                const bool allow_spec_here = spec_on && (dec_ok.size() == 1 || (multi_spec && slots_checked >= slots_check));
+                std::vector<std::pair<Req*, int>> spec_reqs;
+                std::vector<Req*> plain_reqs;
+                for (Req* rp : dec_ok) {
+                    Req& r = *rp;
+                    Slot& sl = slots[r.slot];
+                    const int P = (int) sl.hist.size();
+                    sl.last_logits.clear();
                     const bool has_pen = r.sc().has_penalties();
-                    const bool can_spec = spec_on && !has_pen && P < draft_max_p && draft_slot == sl && draft_pos == P;
-                    if (can_spec && r.rid != sctl_rid) {
-                        sctl.begin_request(P, r.temp <= 0);
-                        sctl_rid = r.rid;
+                    const bool can_spec = allow_spec_here && !has_pen && P < draft_max_p && sl.draft_pos == P;
+                    if (can_spec && r.rid != sl.sctl_rid) {
+                        sl.sctl.begin_request(P, r.temp <= 0);
+                        sl.sctl_rid = r.rid;
                     }
-                    int B = can_spec ? sctl.choose(std::min(r.max_new - r.n_out, ctx - P), P) : 1;
-                    if (B >= 2 && !ensure_slot_pages(sl, P + B - 1)) B = 1;
-                    if (B >= 2) {
-                        SampleCfg sc = r.sc();
-                        std::vector<int> next;
-                        std::vector<strata::ds4::LogprobRow> spec_lps;
-                        const double ts = now();
-                        spec_step(M, drafter, r.pending_tok, P, B, sc, eos_ids, next, sl,
-                                  r.lp_k, r.lp_k >= 0 ? &spec_lps : nullptr);
-                        const int acc = (int) next.size() - 1;
-                        sctl.took_spec(B, acc, now() - ts, P);
-                        r.draft_acc += acc;
-                        r.draft_off += B - 1;
-                        slots[sl].hist.push_back(r.pending_tok);
-                        for (size_t j = 0; j + 1 < next.size(); ++j) {
-                            std::printf("T %d %d\n", r.rid, next[j]);
-                            if (r.lp_k >= 0 && j < spec_lps.size())
-                                std::printf("%s\n", strata::ds4::lp_line(r.rid, spec_lps[j]).c_str());
-                            slots[sl].hist.push_back(next[j]);
-                            ++r.n_out;
-                        }
-                        if (next.size() > 1) std::fflush(stdout);
-                        draft_pos = (int) slots[sl].hist.size();
-                        r.pending_tok = next.back();
-                        if (r.lp_k >= 0 && !spec_lps.empty()) {
-                            r.pending_lp = spec_lps.back();
-                            r.has_pending_lp = true;
-                        }
-                        r.emitted = false;
+                    int B = can_spec ? sl.sctl.choose(std::min(r.max_new - r.n_out, ctx - P), P) : 1;
+                    if (B >= 2 && !ensure_slot_writable(r.slot, P, P + B - 1)) B = 1;
+                    if (B >= 2) spec_reqs.push_back({&r, B});
+                    else plain_reqs.push_back(&r);
+                }
+
+                for (const auto& sp_item : spec_reqs) {
+                    Req& r = *sp_item.first;
+                    const int B = sp_item.second;
+                    const int sl_idx = r.slot;
+                    Slot& sl = slots[sl_idx];
+                    const int P = (int) sl.hist.size();
+                    activate_slot_drafter(sl_idx);
+                    SampleCfg sc = r.sc();
+                    std::vector<int> next;
+                    std::vector<strata::ds4::LogprobRow> spec_lps;
+                    const double ts = now();
+                    spec_step(M, drafter, r.pending_tok, P, B, sc, eos_ids, next, sl_idx,
+                              r.lp_k, r.lp_k >= 0 ? &spec_lps : nullptr);
+                    const int acc = (int) next.size() - 1;
+                    sl.sctl.took_spec(B, acc, now() - ts, P);
+                    r.draft_acc += acc;
+                    r.draft_off += B - 1;
+                    const bool sole_drafter = !any_other_busy_drafter(sl_idx, P) && (int) draft_global_hist.size() == P;
+                    if (!sole_drafter && (int) draft_global_hist.size() > P) draft_global_hist.resize((size_t) P);
+                    sl.hist.push_back(r.pending_tok);
+                    if (sole_drafter) draft_global_hist.push_back(r.pending_tok);
+                    for (size_t j = 0; j + 1 < next.size(); ++j) {
+                        std::printf("T %d %d\n", r.rid, next[j]);
+                        if (r.lp_k >= 0 && j < spec_lps.size())
+                            std::printf("%s\n", strata::ds4::lp_line(r.rid, spec_lps[j]).c_str());
+                        sl.hist.push_back(next[j]);
+                        if (sole_drafter) draft_global_hist.push_back(next[j]);
+                        ++r.n_out;
+                    }
+                    if (next.size() > 1) std::fflush(stdout);
+                    sl.draft_pos = (int) sl.hist.size();
+                    r.pending_tok = next.back();
+                    if (r.lp_k >= 0 && !spec_lps.empty()) {
+                        r.pending_lp = spec_lps.back();
+                        r.has_pending_lp = true;
+                    }
+                    r.emitted = false;
+                }
+
+                if (plain_reqs.size() == 1) {
+                    Req& r = *plain_reqs[0];
+                    const int sl_idx = r.slot;
+                    Slot& sl = slots[sl_idx];
+                    const int P = (int) sl.hist.size();
+                    const bool has_pen = r.sc().has_penalties();
+                    const bool can_spec = spec_on && !has_pen && P < draft_max_p && sl.draft_pos == P;
+                    const double ts = now();
+                    const OutMode om = has_pen ? OutMode::kLogits
+                                       : (r.temp <= 0 ? OutMode::kArgmax : (use_cand ? OutMode::kCand : OutMode::kLogits));
+                    std::vector<float> lo;
+                    std::vector<int> ag;
+                    g_cand.n = -1;
+                    forward(M, &r.pending_tok, 1, P, false, om, std::string(), lo, &ag, t_exp, sl_idx);
+                    sl.hist.push_back(r.pending_tok);
+                    if (drafter && P < draft_max_p && sl.draft_pos == P) {
+                        activate_slot_drafter(sl_idx);
+                        ik2::draft::write_context(drafter, g_taps, g_taps_ld, 0, 1, P);
+                        ik2::draft::set_f_rnn(drafter, g_taps, g_taps_ld, 0);
+                        sl.draft_pos = P + 1;
+                        if (!any_other_busy_drafter(sl_idx, P) && (int) draft_global_hist.size() == P)
+                            draft_global_hist.push_back(r.pending_tok);
+                        else if ((int) draft_global_hist.size() > P)
+                            draft_global_hist.resize((size_t) P);
+                    } else if (sl.draft_pos >= 0) {
+                        if (active_draft_slot == sl_idx) active_draft_slot = -1;
+                        sl.draft_pos = -1;
+                    }
+                    if (can_spec) sl.sctl.took_plain(now() - ts, P);
+                    if (has_pen) {
+                        r.pending_tok = pick_row(lo.data(), r);
+                    } else if (r.temp <= 0) {
+                        r.pending_tok = ag[0];
+                    } else if (g_cand.n >= 0) {
+                        std::vector<std::pair<float, int>> cd(g_cand.n);
+                        for (int i = 0; i < g_cand.n; ++i) cd[i] = {g_cand.val[i], g_cand.idx[i]};
+                        r.pending_tok = pick_top_r(cd, r);
                     } else {
-                        const double ts = now();
-                        const OutMode om = has_pen ? OutMode::kLogits
-                                           : (r.temp <= 0 ? OutMode::kArgmax : (use_cand ? OutMode::kCand : OutMode::kLogits));
-                        std::vector<float> lo;
-                        std::vector<int> ag;
-                        g_cand.n = -1;
-                        forward(M, &r.pending_tok, 1, P, false, om, std::string(), lo, &ag, t_exp, sl);
-                        slots[sl].hist.push_back(r.pending_tok);
-                        if (drafter && P < draft_max_p && draft_slot == sl && draft_pos == P) {
-                            ik2::draft::write_context(drafter, g_taps, g_taps_ld, 0, 1, P);
-                            ik2::draft::set_f_rnn(drafter, g_taps, g_taps_ld, 0);
-                            draft_pos = P + 1;
-                        } else if (draft_slot == sl) {
-                            draft_slot = -1;
-                        }
-                        if (can_spec) sctl.took_plain(now() - ts, P);
-                        if (has_pen) {
-                            r.pending_tok = pick_row(lo.data(), r);
-                        } else if (r.temp <= 0) {
-                            r.pending_tok = ag[0];
-                        } else if (g_cand.n >= 0) {
-                            std::vector<std::pair<float, int>> cd(g_cand.n);
-                            for (int i = 0; i < g_cand.n; ++i) cd[i] = {g_cand.val[i], g_cand.idx[i]};
-                            r.pending_tok = pick_top_r(cd, r);
-                        } else {
-                            r.pending_tok = pick_row(lo.data(), r);
-                        }
-                        if (r.lp_k >= 0) {
-                            if (has_pen || !g_fast || !lo.empty()) {
-                                r.pending_lp = compute_host_lp_r(lo.data(), r.pending_tok, r);
-                            } else {
-                                Work& Wlp = dev_work(0);
-                                if (om == OutMode::kArgmax) k::softcap(Wlp.logits, (size_t) c.n_rows, c.logit_cap, g_s);
-                                ik2_compute_logprobs_gpu(Wlp.logits, c.n_rows, c.n_vocab, 1, &r.pending_tok, r.lp_k,
-                                                         &r.pending_lp, g_s);
-                            }
-                            r.has_pending_lp = true;
-                        }
-                        r.emitted = false;
+                        r.pending_tok = pick_row(lo.data(), r);
                     }
-                } else if (dec_ok.size() >= 2) {
-                    const int B = (int) dec_ok.size();
+                    if (r.lp_k >= 0) {
+                        if (has_pen || !g_fast || !lo.empty()) {
+                            r.pending_lp = compute_host_lp_r(lo.data(), r.pending_tok, r);
+                        } else {
+                            Work& Wlp = dev_work(0);
+                            ik2_compute_logprobs_gpu(Wlp.logits, c.n_rows, c.n_vocab, 1, &r.pending_tok, r.lp_k,
+                                                     &r.pending_lp, g_s, om == OutMode::kArgmax ? c.logit_cap : 0.0f);
+                        }
+                        r.has_pending_lp = true;
+                    }
+                    r.emitted = false;
+                } else if (plain_reqs.size() >= 2) {
+                    const int B = (int) plain_reqs.size();
                     std::vector<int> toks(B), poss(B), sids(B);
                     bool any_sample = false, any_pen = false;
                     for (int b = 0; b < B; ++b) {
-                        Req& r = *dec_ok[b];
+                        Req& r = *plain_reqs[b];
                         toks[b] = r.pending_tok;
                         poss[b] = (int) slots[r.slot].hist.size();
                         sids[b] = r.slot;
-                        slots[r.slot].last_logits.clear();
                         if (r.temp > 0) any_sample = true;
                         if (r.sc().has_penalties()) any_pen = true;
-                        if (draft_slot == r.slot) draft_slot = -1;
+                        if (active_draft_slot == r.slot) active_draft_slot = -1;
+                        slots[r.slot].draft_pos = -1;
                     }
                     if (g_fast) {
                         if (slots_checked < slots_check) {
@@ -7152,7 +7630,7 @@ int main(int argc, char** argv) {
                                 const int aa = (int) (std::max_element(a, a + c.n_vocab) - a);
                                 const int ab = (int) (std::max_element(br, br + c.n_vocab) - br);
                                 dis += aa != ab;
-                                Req& r = *dec_ok[b];
+                                Req& r = *plain_reqs[b];
                                 slots[r.slot].hist.push_back(r.pending_tok);
                                 r.pending_tok = pick_row(a, r);
                                 r.emitted = false;
@@ -7170,7 +7648,7 @@ int main(int argc, char** argv) {
                         int max_gpu_lp_k = -1;
                         std::vector<int> batch_toks(B, 0);
                         for (int b = 0; b < B; ++b) {
-                            Req& r = *dec_ok[b];
+                            Req& r = *plain_reqs[b];
                             slots[r.slot].hist.push_back(r.pending_tok);
                             if (r.sc().has_penalties() || om == OutMode::kLogits) {
                                 r.pending_tok = pick_row(lo.data() + (size_t) b * c.n_vocab, r);
@@ -7202,12 +7680,12 @@ int main(int argc, char** argv) {
                         }
                         if (max_gpu_lp_k >= 0) {
                             Work& Wlp = dev_work(0);
-                            if (om == OutMode::kArgmax) k::softcap(Wlp.logits, (size_t) B * c.n_rows, c.logit_cap, g_s);
                             std::vector<strata::ds4::LogprobRow> batch_lps((size_t) B);
                             ik2_compute_logprobs_gpu(Wlp.logits, c.n_rows, c.n_vocab, B, batch_toks.data(),
-                                                     max_gpu_lp_k, batch_lps.data(), g_s);
+                                                     max_gpu_lp_k, batch_lps.data(), g_s,
+                                                     om == OutMode::kArgmax ? c.logit_cap : 0.0f);
                             for (int b = 0; b < B; ++b) {
-                                Req& r = *dec_ok[b];
+                                Req& r = *plain_reqs[b];
                                 if (r.lp_k >= 0 && !r.sc().has_penalties()) {
                                     if (batch_lps[b].n > r.lp_k) batch_lps[b].n = r.lp_k;
                                     r.pending_lp = std::move(batch_lps[b]);
@@ -7218,7 +7696,7 @@ int main(int argc, char** argv) {
                         }
                     } else {
                         for (int b = 0; b < B; ++b) {
-                            Req& r = *dec_ok[b];
+                            Req& r = *plain_reqs[b];
                             const OutMode om = r.temp <= 0 ? OutMode::kArgmax : OutMode::kLogits;
                             std::vector<float> lo;
                             std::vector<int> ag;
@@ -7513,9 +7991,17 @@ int main(int argc, char** argv) {
         };
         auto parse_ints = [](const std::string& t) {
             std::vector<int> v;
+            v.reserve(t.size() / 5 + 1);
             for (const char* p = t.c_str(); *p;) {
                 if (*p == '-' && p[1] == 0) break;
-                v.push_back(std::atoi(p));
+                bool neg = false;
+                if (*p == '-') {
+                    neg = true;
+                    ++p;
+                }
+                int val = 0;
+                while ((unsigned) (*p - '0') < 10u) val = val * 10 + (*p++ - '0');
+                v.push_back(neg ? -val : val);
                 while (*p && *p != ',') ++p;
                 if (*p == ',') ++p;
             }
@@ -7810,6 +8296,7 @@ int main(int argc, char** argv) {
             SampleCfg req_sc;
             req_sc.temp = temp, req_sc.top_p = top_p, req_sc.min_p = min_p, req_sc.top_k = top_k;
             req_sc.pen_rep = pen_rep, req_sc.pen_freq = pen_freq, req_sc.pen_pres = pen_pres, req_sc.pen_last_n = pen_last_n;
+            req_sc.salt = rng();
             req_sc.rng = &rng;
             const bool has_pen = req_sc.has_penalties();
             const bool turn_spec = spec_on && (int) hist.size() < draft_max_p;
@@ -7969,9 +8456,8 @@ int main(int argc, char** argv) {
                     greedy_tok = ag[0];
                     if (serve_maya && req_lp_k >= 0) {
                         Work& Wlp = dev_work(g_fast ? 0 : g_cur);
-                        k::softcap(Wlp.logits, (size_t) c.n_rows, c.logit_cap, g_s);
                         ik2_compute_logprobs_gpu(Wlp.logits, c.n_rows, c.n_vocab, 1, &greedy_tok, req_lp_k,
-                                                 &pending_lp, g_s);
+                                                 &pending_lp, g_s, c.logit_cap);
                         has_pending_lp = true;
                     }
                     last.clear();

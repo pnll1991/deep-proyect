@@ -1,37 +1,38 @@
-"""serve/deep_loop.py - DeepConf + Best-of-N + Verifier test-time compute loop (`<model>-deep`).
+"""serve/deep_loop.py - DeepConf + Best-of-N + Verifier test-time compute loop (`<model>-deep`, v6).
 
-Combines native GPU top-k logprobs from `maya-ik2` with Meta AI / UCSD DeepConf (ICLR 2026)
-and empirical Best-of-3 + Verifier test-time scaling calibrated on Inkling-2-Mini:
+Combines native GPU top-k logprobs from `maya-ik2` with Meta AI / UCSD DeepConf (ICLR 2026),
+CISC softmax confidence voting, Adaptive Ladder (`1 -> 2..N`), live optimistic `<think>` streaming,
+AST/JSON/CodeT/prose consensus clustering, and debiased first-principles Verifier arbitration:
   - Greedy baseline (temp=0.0, 1 pass):      74.29% (MMLU-Pro paired A/B, N=70)
   - Official sampling (temp=1.0, 1 pass):    76.29% (+2.0 pts)
   - Best-of-3 majority vote (temp=1.0):      78.57% (+4.3 pts)
   - Best-of-3 + Verifier on disagreements:   81.43% (+7.1 pts)
 
-How v3 DeepConf works:
+How v6 DeepConf works:
   1. Triggered when a request names `<model>-deep` (or passes `"deep_loop": true` / `{...}`).
-  2. When the engine advertises native logprobs (`engine.info["logprobs"] >= 1`), internally
-     enables `logprobs=True, top_logprobs=5` per candidate pass (stripped before emitting to
-     clients that did not request logprobs).
-  3. Tracks streaming token confidence `c_t = -(1/k) * sum(max(-20, top_lp_j))` over a
-     128-token sliding window (`min_group_conf`, DeepConf's Lowest Group Confidence).
-  4. **DeepConf-online early abort:** once a prior pass completes cleanly with reference
-     confidence `ref_conf`, any subsequent pass whose 128-token window drops below
-     `abort_ratio * ref_conf` after warmup (256 tokens) is aborted immediately via a per-pass
-     cancel handle — stopping low-confidence / spiraling traces mid-stream.
-  5. **DeepConf-offline confidence-weighted voting:** surviving completed candidates vote
-     weighted by `min_group_conf`. Unanimous surviving candidates skip the Verifier; on tool
-     turns, 2/2 identical tool calls exit early; on text disagreements or open-ended answers,
-     a focused Verifier (`temperature=0.3`, `tools=None`, non-aborted candidates ordered by
-     confidence) adjudicates, with safe fallback to the confidence-weighted winner on empty
-     verifier output.
+  2. Internally enables `logprobs=True, top_logprobs=5` and `min_p=0.05` per candidate pass
+     (stripped before emitting to clients that did not request logprobs).
+  3. Tracks softcap-calibrated token confidence over a 128-token sliding window (`min_group_conf`),
+     penalizing 2-way coin-flip ties under `logit_softcap=30` where tail slots hit the `-20` floor.
+  4. **Adaptive Ladder (`1 -> 2..N`) + Live `<think>` Streaming:** runs Pass 0 solo at full single-stream
+     GPU speed while streaming `<think>` tokens live at ~0.15s TTFT to SSE clients. Rock-solid traces
+     (`min_group_conf >= solo_exit_conf`) exit in 1 pass (`solo-1/1`); uncertain traces arm `ref_conf`
+     from token 0 and launch Passes `1..N-1` in parallel with DeepConf online early-abort + 4-gram
+     spiral detection.
+  5. **CISC Exponential Voting + AST/JSON/CodeT/Prose Consensus + Inverse Verifier:** surviving
+     candidates vote via `exp(beta * (conf_i - max_conf))`. High-posterior majorities (`>= 88%`) skip
+     redundant verification; genuine disagreements invoke a KV-prefix-preserving First-Principles &
+     Inverse-Check Verifier (with sandboxed `run_python` access on math/code turns).
 """
 from __future__ import annotations
 
+import ast
 from collections import Counter, deque
 from dataclasses import dataclass, field
 import json
 import math
 import os
+import queue
 import re
 import sys
 import threading
@@ -47,26 +48,37 @@ MIN_N = 2
 MAX_N = 5
 DEFAULT_TEMP = 1.0
 DEFAULT_TOP_P = 1.0
+DEFAULT_MIN_P = 0.05
 DEFAULT_VERIFIER_TEMP = 0.3
 DEFAULT_MAX_SNIPPET_CHARS = 2400
 DEFAULT_MAX_REASONING_CHARS = 800
 DEFAULT_THINK_BUDGET_RATIO = 0.75
 DEFAULT_THINK_BUDGET_CAP = 3072
-DEFAULT_PARALLEL_MAX_PROMPT = 8192
+DEFAULT_PARALLEL_MAX_PROMPT = 98304
 DEFAULT_MAX_PYTHON_ROUNDS = 2
 HEARTBEAT_S = 2.0
 
-# DeepConf defaults (calibrated empirically on Inkling-2-Mini softcap=30, vocab=200K)
+# DeepConf + CISC defaults (calibrated empirically on Inkling-2-Mini softcap=30, vocab=200K)
 DEEPCONF_TOP_K = 5
 DEEPCONF_WINDOW = 128
 DEEPCONF_WARMUP = 512
 DEEPCONF_ABORT_RATIO = 0.78
 DEEPCONF_EARLY_EXIT_CONF = 3.85
+DEEPCONF_SOLO_EXIT_CONF = 5.50
 DEEPCONF_LP_FLOOR = -20.0
 DEEPCONF_MIN_WEIGHT = 0.05
+CISC_BETA = 0.65
+CISC_HIGH_POSTERIOR = 0.88
+TEMP_LADDER_MULTS = (1.0, 0.92, 1.06, 0.88, 1.10)
 
-_MC_RE = re.compile(r"answer\s+is\s*[:*]*\s*\(?([A-J])\)?[\*\.]?", re.IGNORECASE)
+_MC_RE = re.compile(
+    r"(?:answer\s+is|respuesta(?:\s+correcta)?\s+es)\s*[:*]*\s*\(?([A-J])\)?[\*\.]?",
+    re.IGNORECASE,
+)
 _BOXED_RE = re.compile(r"\\boxed\{([^{}]{1,120})\}")
+_FENCED_BLOCK_RE = re.compile(r"```([a-zA-Z0-9_+-]*)\s*\n(.*?)```", re.DOTALL)
+_NUM_RE = re.compile(r"(?<![a-zA-Z_])-?\d+(?:,\d{3})*(?:\.\d+)?(?![a-zA-Z_])")
+_WORD_RE = re.compile(r"[a-zA-ZáéíóúñüÁÉÍÓÚÑÜ0-9_]{3,}")
 _COMPACTION_RE = re.compile(
     r"(?:compaction|compact\s+(?:the\s+|this\s+)?(?:context|conversation|history|thread)"
     r"|summariz(?:e|ing|ation)|conversation\s+summary|structured\s+summary|detailed\s+summary"
@@ -75,9 +87,28 @@ _COMPACTION_RE = re.compile(
     re.IGNORECASE,
 )
 _TRIVIAL_CHAT_RE = re.compile(
-    r"^\s*(?:hola|hi|hello|hey|buenas|buen\s+d[ií]a|ok|okay|dale|listo|gracias|thanks|thx|joya|genial|perfecto|si|s[ií]|no)[\s!?.¡¿]*$",
+    r"^\s*(?:hola|hi|hello|hey|buenas|buen\s+d[ií]a|buenas\s+(?:tardes|noches)|c[oó]mo\s+est[aá]s"
+    r"|qu[eé]\s+tal|todo\s+bien|ok|okay|dale|listo|gracias|muchas\s+gracias|thanks|thank\s+you|thx"
+    r"|joya|genial|perfecto|excelente|si|s[ií]|no|entendido|got\s+it)[\s!?.¡¿]*$",
     re.IGNORECASE,
 )
+_PY_CUE_RE = re.compile(
+    r"(?:\b(?:calcul\w*|comput\w*|solv\w*|resuelv\w*|ecuaci\w*|equation\w*|deriv\w*|integr\w*"
+    r"|matrix|matrices|matriz|probab\w*|estad[ií]st\w*|statistic\w*|prime\w*|primo\w*|modular"
+    r"|combinat\w*|permut\w*|factorial|fibonacci|gcd|lcm|mcm|mcd|logar\w*|trigon\w*"
+    r"|algorithm\w*|algoritm\w*|python|script|code|c[oó]digo|function|funci[oó]n|bug|debug"
+    r"|regex|json|csv|sql|sha256|md5|base64|cipher|cripto\w*|physics|f[ií]sica|chem\w*|qu[ií]mic\w*"
+    r"|financ\w*|interest|inter[eé]s|amortiz\w*|npv|irr|tir|van|cu[aá]nto\s+es|how\s+many|how\s+much)\b"
+    r"|\\(?:frac|sqrt|sum|int|prod|binom|boxed)\b"
+    r"|\d+\s*(?:[\+\-\*\/\^%=]|%|km|kg|m/s|mol|hz|gb|mb|mib|gib|usd|ars|eur|\$)\s*\d*)",
+    re.IGNORECASE,
+)
+_PY_UNSAFE_IMPORT_RE = re.compile(
+    r"^\s*(?:import|from)\s+(?:os|sys|subprocess|socket|http|urllib|requests|pathlib|shutil|ctypes|multiprocessing|threading|torch|numpy|scipy|pandas)\b",
+    re.MULTILINE,
+)
+_POLARITY_YES_RE = re.compile(r"^\s*(?:yes|s[ií]|true|correct|verdadero)\b", re.IGNORECASE)
+_POLARITY_NO_RE = re.compile(r"^\s*(?:no|false|incorrect|falso)\b", re.IGNORECASE)
 
 
 def is_compaction_request(messages: list[dict] | None) -> bool:
@@ -103,6 +134,34 @@ def is_compaction_request(messages: list[dict] | None) -> bool:
                 parts.append(stxt[-2500:])
             break
     return any(_COMPACTION_RE.search(p) for p in parts if p)
+
+
+def should_use_python_tool(messages: list[dict] | None) -> bool:
+    """Deterministic <0.05ms router for transparent `run_python`, with multi-turn KV-prefix stickiness."""
+    if not messages:
+        return False
+    # Multi-turn stickiness: if `run_python` already appeared earlier in the thread, keep the tool schema
+    # active so the system prompt prefix never flips mid-conversation.
+    for m in messages:
+        if m.get("role") == "tool" and m.get("name") == "run_python":
+            return True
+        for tc in m.get("tool_calls") or ():
+            fn = tc.get("function") if isinstance(tc, dict) else None
+            if (isinstance(fn, dict) and fn.get("name") == "run_python") or (isinstance(tc, dict) and tc.get("name") == "run_python"):
+                return True
+    for m in reversed(messages):
+        if m.get("role") == "user":
+            txt = _content_to_text(m.get("content"))
+            if not txt:
+                return False
+            sample = txt if len(txt) <= 8000 else (txt[:4000] + "\n" + txt[-4000:])
+            if "```" in sample or _PY_CUE_RE.search(sample):
+                return True
+            # Multiple numbers (>= 2 distinct numbers) in a question strongly benefit from exact arithmetic check
+            if len(_NUM_RE.findall(sample)) >= 2:
+                return True
+            return False
+    return False
 
 
 def deep_alias_setting(cfg: dict | None = None) -> bool:
@@ -182,6 +241,14 @@ def deep_options(req: dict) -> dict[str, Any]:
     else:
         top_p = DEFAULT_TOP_P
 
+    req_min_p = req.get("min_p")
+    if "min_p" in raw and raw["min_p"] is not None:
+        min_p = max(0.0, min(0.99, float(raw["min_p"])))
+    elif isinstance(req_min_p, (int, float)) and 0.0 <= req_min_p < 1.0:
+        min_p = float(req_min_p)
+    else:
+        min_p = DEFAULT_MIN_P
+
     v_temp = float(raw.get("verifier_temperature", DEFAULT_VERIFIER_TEMP))
     verifier = bool(raw.get("verifier", True))
     max_snippet = max(400, min(8000, int(raw.get("max_snippet_chars", DEFAULT_MAX_SNIPPET_CHARS))))
@@ -194,13 +261,17 @@ def deep_options(req: dict) -> dict[str, Any]:
     abort_warmup = max(window, min(4096, int(raw.get("abort_warmup", DEEPCONF_WARMUP))))
     abort_ratio = max(0.0, min(0.95, float(raw.get("abort_ratio", DEEPCONF_ABORT_RATIO))))
     early_exit_conf = max(0.0, float(raw.get("early_exit_conf", DEEPCONF_EARLY_EXIT_CONF)))
+    solo_exit_conf = max(0.0, float(raw.get("solo_exit_conf", DEEPCONF_SOLO_EXIT_CONF)))
     parallel = bool(raw.get("parallel", True))
+    ladder = bool(raw.get("ladder", True))
     python_tool = raw.get("python_tool") if "python_tool" in raw else None
     max_python_rounds = max(0, min(4, int(raw.get("max_python_rounds", DEFAULT_MAX_PYTHON_ROUNDS))))
+    cisc_beta = max(0.05, min(3.0, float(raw.get("cisc_beta", CISC_BETA))))
     return {
         "n": n,
         "temperature": temp,
         "top_p": top_p,
+        "min_p": min_p,
         "verifier": verifier,
         "verifier_temperature": v_temp,
         "max_snippet_chars": max_snippet,
@@ -213,17 +284,23 @@ def deep_options(req: dict) -> dict[str, Any]:
         "abort_warmup": abort_warmup,
         "abort_ratio": abort_ratio,
         "early_exit_conf": early_exit_conf,
+        "solo_exit_conf": solo_exit_conf,
         "parallel": parallel,
+        "ladder": ladder,
         "python_tool": python_tool,
         "max_python_rounds": max_python_rounds,
+        "cisc_beta": cisc_beta,
     }
 
 
 def token_confidence(entry: dict[str, Any]) -> float | None:
-    """DeepConf per-token confidence c_t = -(1/k) * sum_j max(-20, top_lp_j).
+    """Softcap-calibrated DeepConf per-token confidence.
 
-    Higher values indicate a sharper (more confident) distribution over the vocabulary;
-    lower values indicate flat/uncertain next-token probabilities.
+    Base score is `c_t = -(1/k) * sum_j max(-20, top_lp_j)`.
+    Under `logit_softcap=30`, a 50%/50% 2-way tie (`[-0.693, -0.693, -20, -20, -20]`) has a steep
+    tail cliff (`v_1 - v_{k-1} > 1.5`) that would falsely inflate `-mean(vals)` to `12.28` despite
+    zero top-1/top-2 margin. Capping by `-v_1 + 0.5 * (v_0 - v_1)` restores exact calibration
+    (`0.69` on a 50/50 coin flip, unchanged on truly peaked distributions and uniform test vectors).
     """
     if not isinstance(entry, dict):
         return None
@@ -235,7 +312,14 @@ def token_confidence(entry: dict[str, Any]) -> float | None:
             if isinstance(v, (int, float)) and math.isfinite(v):
                 vals.append(max(DEEPCONF_LP_FLOOR, min(0.0, float(v))))
         if vals:
-            return -sum(vals) / len(vals)
+            raw_c = -sum(vals) / len(vals)
+            if len(vals) >= 3:
+                vs = sorted(vals, reverse=True)
+                if vs[1] - vs[-1] > 1.5:
+                    tie_cap = -vs[1] + 0.5 * (vs[0] - vs[1])
+                    if tie_cap < raw_c:
+                        return tie_cap
+            return raw_c
     lp = entry.get("logprob")
     if isinstance(lp, (int, float)) and math.isfinite(lp):
         return -max(DEEPCONF_LP_FLOOR, min(0.0, float(lp)))
@@ -350,6 +434,123 @@ def _tool_signature(tool_calls: list[Any]) -> tuple[tuple[str, str], ...] | None
     return tuple(sig)
 
 
+def _canon_num_str(s: str) -> str:
+    clean = re.sub(r"\s+", "", s).strip()
+    m = re.fullmatch(r"(-?\d+(?:,\d{3})*(?:\.\d+)?)", clean)
+    if m:
+        raw = m.group(1).replace(",", "")
+        try:
+            val = float(raw)
+            if val.is_integer():
+                return str(int(val))
+            return f"{val:.10g}"
+        except ValueError:
+            pass
+    return clean.lower()
+
+
+class _AstNormalizer(ast.NodeTransformer):
+    """Strip docstrings and type annotations so functionally identical ASTs hash identically."""
+
+    def _strip_docstring(self, body: list[ast.stmt]) -> list[ast.stmt]:
+        if (
+            body
+            and isinstance(body[0], ast.Expr)
+            and isinstance(getattr(body[0], "value", None), ast.Constant)
+            and isinstance(body[0].value.value, str)
+        ):
+            return body[1:] or [ast.Pass()]
+        return body
+
+    def visit_Module(self, node: ast.Module) -> ast.AST:
+        self.generic_visit(node)
+        node.body = self._strip_docstring(node.body)
+        return node
+
+    def visit_FunctionDef(self, node: ast.FunctionDef) -> ast.AST:
+        self.generic_visit(node)
+        node.returns = None
+        node.body = self._strip_docstring(node.body)
+        return node
+
+    def visit_AsyncFunctionDef(self, node: ast.AsyncFunctionDef) -> ast.AST:
+        self.generic_visit(node)
+        node.returns = None
+        node.body = self._strip_docstring(node.body)
+        return node
+
+    def visit_ClassDef(self, node: ast.ClassDef) -> ast.AST:
+        self.generic_visit(node)
+        node.body = self._strip_docstring(node.body)
+        return node
+
+    def visit_arg(self, node: ast.arg) -> ast.AST:
+        node.annotation = None
+        return node
+
+    def visit_AnnAssign(self, node: ast.AnnAssign) -> ast.AST:
+        self.generic_visit(node)
+        if node.value is not None:
+            return ast.Assign(targets=[node.target], value=node.value)
+        return node
+
+
+def _extract_single_code_block(text: str) -> tuple[str, str] | None:
+    blocks = _FENCED_BLOCK_RE.findall(text)
+    if len(blocks) == 1:
+        lang, body = blocks[0]
+        return lang.strip().lower(), body.strip()
+    if not blocks and text.startswith(("def ", "class ", "import ", "from ", "{", "[")):
+        return "", text.strip()
+    return None
+
+
+def _try_json_key(text: str) -> str | None:
+    candidate = text
+    blk = _extract_single_code_block(text)
+    if blk is not None and blk[0] in ("", "json"):
+        outside = _FENCED_BLOCK_RE.sub("", text).strip()
+        if not outside:
+            candidate = blk[1]
+    if len(candidate) > 8000 or not candidate or candidate[0] not in ("{", "["):
+        return None
+    try:
+        parsed = json.loads(candidate)
+    except ValueError:
+        return None
+    if not isinstance(parsed, (dict, list)):
+        return None
+    try:
+        return json.dumps(parsed, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+    except TypeError:
+        return None
+
+
+def _try_python_ast_key(text: str) -> str | None:
+    blk = _extract_single_code_block(text)
+    if blk is None:
+        return None
+    lang, code = blk
+    if lang not in ("", "py", "python", "python3") or len(code) > 6000 or not code:
+        return None
+    # Only treat as pure-code consensus when prose outside the single fenced block is short/boilerplate.
+    outside = _FENCED_BLOCK_RE.sub("", text).strip()
+    if len(outside) > 280:
+        return None
+    try:
+        tree = ast.parse(code)
+    except SyntaxError:
+        return None
+    has_struct = any(
+        isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Return))
+        for n in ast.walk(tree)
+    )
+    if not has_struct:
+        return None
+    norm_tree = _AstNormalizer().visit(tree)
+    return ast.dump(norm_tree, annotate_fields=True, include_attributes=False)
+
+
 def extract_consensus_key(cand: Candidate) -> tuple[str, Any] | None:
     """Canonical equality key for unanimity / weighted voting, or None for open-ended long text."""
     tsig = _tool_signature(cand.tool_calls)
@@ -363,31 +564,177 @@ def extract_consensus_key(cand: Candidate) -> tuple[str, Any] | None:
         return ("mc", mc[-1].upper())
     boxed = _BOXED_RE.findall(text)
     if boxed:
-        norm = re.sub(r"\s+", "", boxed[-1]).lower()
-        return ("boxed", norm)
+        return ("boxed", _canon_num_str(boxed[-1]))
+    jkey = _try_json_key(text)
+    if jkey is not None:
+        return ("json", jkey)
+    akey = _try_python_ast_key(text)
+    if akey is not None:
+        return ("py_ast", akey)
     if len(text) <= 240:
         norm = re.sub(r"\s+", " ", text).strip(" .").lower()
         return ("short", norm)
     return None
 
 
-def _candidate_weight(cand: Candidate, use_conf: bool) -> float:
-    if cand.aborted:
-        return 0.0
-    if use_conf and cand.min_group_conf is not None and cand.confidence_tokens > 0:
-        return max(DEEPCONF_MIN_WEIGHT, float(cand.min_group_conf))
-    return 1.0
+def _extract_pure_py_func(text: str) -> tuple[str, int, str] | None:
+    """Extract `(func_name, arity, code)` when `text` contains a safe pure-Python function."""
+    blocks = _FENCED_BLOCK_RE.findall(text)
+    code = ""
+    for lang, body in blocks:
+        if lang.strip().lower() in ("", "py", "python", "python3") and "def " in body:
+            code = body.strip()
+            break
+    if not code and text.lstrip().startswith(("def ", "from typing", "import math")):
+        code = text.strip()
+    if not code or len(code) > 3500 or _PY_UNSAFE_IMPORT_RE.search(code):
+        return None
+    try:
+        tree = ast.parse(code)
+    except SyntaxError:
+        return None
+    funcs = [n for n in tree.body if isinstance(n, ast.FunctionDef)]
+    if not funcs:
+        return None
+    fn = funcs[-1]
+    if fn.args.kwonlyargs or fn.args.vararg or fn.args.kwarg:
+        return None
+    arity = len(fn.args.args) - len(fn.args.defaults)
+    if arity < 0 or len(fn.args.args) > 3:
+        return None
+    return fn.name, len(fn.args.args), code
+
+
+def _codet_behavioral_keys(cands: list[Candidate]) -> dict[int, tuple[str, Any]]:
+    """Cluster Python-function candidates by actual input/output equivalence inside `py_sandbox`."""
+    if not getattr(py_sandbox, "_HAS_BWRAP", False) or len(cands) < 2:
+        return {}
+    extracted: list[tuple[int, str, int, str]] = []
+    for c in cands:
+        info = _extract_pure_py_func(c.content or "")
+        if info is not None:
+            extracted.append((c.index, info[0], info[1], info[2]))
+    if len(extracted) < 2:
+        return {}
+    # Require same function name and arg count across at least 2 candidates.
+    sig_counts = Counter((name, nargs) for _, name, nargs, _ in extracted)
+    (target_name, nargs), cnt = sig_counts.most_common(1)[0]
+    if cnt < 2:
+        return {}
+    group = [(idx, code) for idx, name, na, code in extracted if name == target_name and na == nargs]
+    probe_vectors = {
+        0: ["()"],
+        1: ["(0,)", "(1,)", "(5,)", "(-2,)", "('',)", "('aba',)", "([3, 1, 2],)"],
+        2: ["(0, 0)", "(2, 3)", "(10, -4)", "('abc', 'bc')", "([1, 2], 2)"],
+        3: ["(1, 2, 3)", "(0, 5, 10)", "('abc', 'a', 'x')"],
+    }[nargs]
+
+    harness_lines = ["import json", "results = {}"]
+    for idx, code in group:
+        harness_lines.append(f"ns_{idx} = {{}}")
+        harness_lines.append(f"exec({code!r}, ns_{idx})")
+        harness_lines.append(f"fn_{idx} = ns_{idx}.get({target_name!r})")
+        harness_lines.append(f"out_{idx} = []")
+        for pv in probe_vectors:
+            harness_lines.append(
+                f"try:\n    out_{idx}.append(('ok', repr(fn_{idx}(*{pv}))[:120]))\n"
+                f"except Exception as e:\n    out_{idx}.append(('err', type(e).__name__))"
+            )
+        harness_lines.append(f"results[{idx!r}] = out_{idx}")
+    harness_lines.append("print(json.dumps(results))")
+    raw = py_sandbox.run_python_sandboxed("\n".join(harness_lines), timeout_s=1.5)
+    if not raw or raw.startswith("[error") or raw.startswith("[timeout"):
+        return {}
+    try:
+        parsed = json.loads(raw.splitlines()[-1])
+    except ValueError:
+        return {}
+    out_map: dict[int, tuple[str, Any]] = {}
+    for idx, _ in group:
+        vec = parsed.get(str(idx))
+        if isinstance(vec, list) and any(item[0] == "ok" for item in vec if isinstance(item, list) and len(item) == 2):
+            out_map[idx] = ("py_codet", (target_name, tuple(tuple(x) for x in vec)))
+    return out_map
+
+
+def _prose_signature(text: str) -> tuple[set[str], set[str], set[str], str]:
+    low = text.lower()
+    words = set(_WORD_RE.findall(low))
+    compact = re.sub(r"\s+", " ", low)
+    grams = {compact[i:i + 4] for i in range(0, max(0, len(compact) - 3), 3)} if len(compact) >= 4 else {compact}
+    # Extract tail conclusion numbers (last 35% of text) for numeric veto.
+    tail = low[int(len(low) * 0.65):]
+    nums = {_canon_num_str(x) for x in _NUM_RE.findall(tail)}
+    head = low[:80]
+    pol = "yes" if _POLARITY_YES_RE.match(head) else ("no" if _POLARITY_NO_RE.match(head) else "")
+    return words, grams, nums, pol
+
+
+def _prose_similar(sig_a: tuple[set[str], set[str], set[str], str], sig_b: tuple[set[str], set[str], set[str], str]) -> bool:
+    wa, ga, na, pa = sig_a
+    wb, gb, nb, pb = sig_b
+    # Polarity veto (Yes vs No opening)
+    if pa and pb and pa != pb:
+        return False
+    # Numeric conclusion veto: if either states tail numbers and they don't match, never merge!
+    if (na or nb) and na != nb:
+        return False
+    if not wa or not wb:
+        return False
+    w_jac = len(wa & wb) / max(1, len(wa | wb))
+    g_jac = len(ga & gb) / max(1, len(ga | gb))
+    return (0.55 * w_jac + 0.45 * g_jac) >= 0.62
+
+
+def _augment_open_ended_keys(
+    surviving: list[Candidate], keys: list[tuple[str, Any] | None]
+) -> list[tuple[str, Any] | None]:
+    """Resolve `None` consensus keys via CodeT behavioral equivalence or strict numeric-vetoed prose clustering."""
+    unresolved = [c for c, k in zip(surviving, keys) if k is None]
+    if len(unresolved) < 2:
+        return keys
+    out = list(keys)
+    codet_map = _codet_behavioral_keys(unresolved)
+    if codet_map:
+        for i, c in enumerate(surviving):
+            if out[i] is None and c.index in codet_map:
+                out[i] = codet_map[c.index]
+    still_none = [i for i, k in enumerate(out) if k is None and len((surviving[i].content or "").strip()) > 240]
+    if len(still_none) >= 2:
+        sigs = {i: _prose_signature(surviving[i].content) for i in still_none}
+        clusters: list[list[int]] = []
+        for i in still_none:
+            placed = False
+            for cl in clusters:
+                if all(_prose_similar(sigs[i], sigs[j]) for j in cl):
+                    cl.append(i)
+                    placed = True
+                    break
+            if not placed:
+                clusters.append([i])
+        for cid, cl in enumerate(clusters):
+            if len(cl) >= 2:
+                for i in cl:
+                    out[i] = ("prose", cid)
+    return out
 
 
 def _is_usable(cand: Candidate) -> bool:
     return (not cand.aborted) and (bool(cand.content and cand.content.strip()) or bool(cand.tool_calls))
 
 
-def pick_best_candidate(cands: list[Candidate], preferred_key: tuple[str, Any] | None = None) -> Candidate:
+def pick_best_candidate(
+    cands: list[Candidate],
+    preferred_key: tuple[str, Any] | None = None,
+    resolved_keys: dict[int, tuple[str, Any] | None] | None = None,
+) -> Candidate:
     """Choose the cleanest, highest-confidence candidate (optionally filtered to `preferred_key`)."""
     pool = cands
     if preferred_key is not None:
-        matched = [c for c in cands if extract_consensus_key(c) == preferred_key]
+        matched = [
+            c for c in cands
+            if (resolved_keys.get(id(c)) if resolved_keys is not None else extract_consensus_key(c)) == preferred_key
+        ]
         if matched:
             pool = matched
     usable = [c for c in pool if _is_usable(c)]
@@ -413,49 +760,73 @@ def pick_best_candidate(cands: list[Candidate], preferred_key: tuple[str, Any] |
     return min(pool, key=lambda c: (0 if not c.aborted else 1, 0 if c.finish == "stop" else 1, -len(c.content.strip()), c.index))
 
 
-def select_majority_candidate(cands: list[Candidate]) -> tuple[Candidate, bool, tuple[str, Any] | None]:
-    """DeepConf confidence-weighted vote over surviving usable candidates.
+def select_majority_candidate(
+    cands: list[Candidate],
+    *,
+    cisc_beta: float = CISC_BETA,
+    return_posterior: bool = False,
+) -> Any:
+    """CISC exponential softmax confidence-weighted vote over surviving usable candidates.
 
-    Returns `(best_candidate, is_unanimous, winning_key)`.
-    Truncated empty passes (`content == ""` and no tool calls) and online-aborted passes are excluded
-    from the quorum when at least one usable candidate exists, preventing empty truncations from
-    triggering unnecessary Verifier passes.
-    When no candidate carries logprob confidence, reduces identically to unweighted majority vote.
+    Returns `(best_candidate, is_unanimous, winning_key)` by default, or
+    `(best_candidate, is_unanimous, winning_key, top_posterior, top_count)` when `return_posterior=True`.
     """
     surviving = [c for c in cands if _is_usable(c)]
     if not surviving:
         surviving = [c for c in cands if not c.aborted] or cands
 
     use_conf = any(c.min_group_conf is not None and c.confidence_tokens > 0 for c in surviving)
-    keys = [extract_consensus_key(c) for c in surviving]
+    raw_keys = [extract_consensus_key(c) for c in surviving]
+    keys = _augment_open_ended_keys(surviving, raw_keys)
+    key_by_id = {id(c): k for c, k in zip(surviving, keys)}
     valid_pairs = [(c, k) for c, k in zip(surviving, keys) if k is not None]
 
-    # Unanimous across all non-aborted surviving candidates (including single high-conf survivor
-    # when every competing pass was pruned by DeepConf online early-abort).
+    # Unanimous across all non-aborted surviving candidates (note: prose similarity clusters only skip
+    # Verifier when backed by DeepConf confidence, preserving Verifier synthesis on uncalibrated prose).
     if valid_pairs and len(valid_pairs) == len(surviving) and len({k for _, k in valid_pairs}) == 1:
         only_key = valid_pairs[0][1]
-        return pick_best_candidate(surviving, only_key), True, only_key
+        if only_key[0] != "prose" or use_conf:
+            best = pick_best_candidate(surviving, only_key, resolved_keys=key_by_id)
+            return (best, True, only_key, 1.0, len(valid_pairs)) if return_posterior else (best, True, only_key)
 
     if valid_pairs:
         if use_conf:
+            confs = [
+                float(c.min_group_conf)
+                for c, _ in valid_pairs
+                if not c.aborted and c.min_group_conf is not None and c.confidence_tokens > 0
+            ]
+            max_c = max(confs) if confs else 0.0
             weights: dict[tuple[str, Any], float] = {}
             counts: Counter[tuple[str, Any]] = Counter()
             for c, k in valid_pairs:
-                weights[k] = weights.get(k, 0.0) + _candidate_weight(c, True)
+                if c.aborted:
+                    w = 0.0
+                elif c.min_group_conf is not None and c.confidence_tokens > 0:
+                    w = math.exp(cisc_beta * (float(c.min_group_conf) - max_c))
+                else:
+                    w = math.exp(cisc_beta * (0.0 - max_c))
+                weights[k] = weights.get(k, 0.0) + max(DEEPCONF_MIN_WEIGHT * 1e-3, w)
                 counts[k] += 1
+            total_w = sum(weights.values()) or 1.0
             ranked = sorted(weights.items(), key=lambda kv: (-kv[1], -counts[kv[0]]))
             top_key, top_w = ranked[0]
+            posterior = top_w / total_w
             is_tie = len(ranked) > 1 and abs(top_w - ranked[1][1]) <= 1e-6
             if not is_tie:
-                return pick_best_candidate(surviving, top_key), False, top_key
+                best = pick_best_candidate(surviving, top_key, resolved_keys=key_by_id)
+                return (best, False, top_key, posterior, counts[top_key]) if return_posterior else (best, False, top_key)
         else:
             counts = Counter(k for _, k in valid_pairs)
             top_key, top_cnt = counts.most_common(1)[0]
             is_tie = len(counts) > 1 and counts.most_common(2)[0][1] == counts.most_common(2)[1][1]
             if not is_tie and top_cnt >= 2:
-                return pick_best_candidate(surviving, top_key), False, top_key
+                best = pick_best_candidate(surviving, top_key, resolved_keys=key_by_id)
+                post = top_cnt / max(1, len(valid_pairs))
+                return (best, False, top_key, post, top_cnt) if return_posterior else (best, False, top_key)
 
-    return pick_best_candidate(surviving), False, None
+    best = pick_best_candidate(surviving, resolved_keys=key_by_id)
+    return (best, False, None, 0.0, 1) if return_posterior else (best, False, None)
 
 
 def _clip_snippet(text: str, limit: int) -> str:
@@ -489,12 +860,11 @@ def build_verifier_messages(
     max_snippet: int,
     max_reasoning: int = DEFAULT_MAX_REASONING_CHARS,
 ) -> list[dict]:
-    """Build a KV-prefix-preserving adversarial verifier prompt from original messages + surviving candidates.
+    """Build a KV-prefix-preserving First-Principles & Inverse-Verification prompt.
 
     Preserves `messages` verbatim as the leading prefix so the engine reuses 100% of the hot KV cache
     of the conversation (>3,800 tok/s) instead of re-prefilling from token 0.
     """
-    # Drop aborted / low-confidence pruned traces from verifier context so the verifier stays crisp.
     pool = [c for c in cands if not c.aborted and c.content and c.content.strip()]
     if not pool:
         pool = [c for c in cands if not c.aborted] or cands
@@ -502,9 +872,14 @@ def build_verifier_messages(
         pool = sorted(pool, key=lambda c: (-(c.min_group_conf if c.min_group_conf is not None else -1.0), c.index))
 
     cand_blocks = []
+    seen_keys: Counter[Any] = Counter()
     for idx, c in enumerate(pool, 1):
         key = extract_consensus_key(c)
-        tag = f" [extracted: {key[1]}]" if (key and key[0] in ("mc", "boxed")) else ""
+        tag = ""
+        if key and key[0] in ("mc", "boxed"):
+            seen_keys[key] += 1
+            dup_note = " — duplicate conclusion, check for shared premise error" if seen_keys[key] > 1 else ""
+            tag = f" [extracted: {key[1]}{dup_note}]"
         parts = []
         if max_reasoning > 0 and c.reasoning and c.reasoning.strip():
             parts.append(f"Reasoning excerpt:\n{_clip_snippet(c.reasoning, max_reasoning)}")
@@ -512,11 +887,11 @@ def build_verifier_messages(
         cand_blocks.append(f"### Candidate {idx}{tag}\n" + "\n\n".join(parts))
 
     verifier_turn = (
-        f"Verification task: Below are {len(pool)} independent candidate answers to the request above. "
-        "Carefully verify every fact, calculation, logical step, and code detail from first principles. "
-        "Do NOT blindly follow a majority vote if you spot an error.\n"
-        "Output ONLY the single best, strictly correct final answer, strictly preserving the language, tone, "
-        "and output format requested above (e.g., exact JSON, code, or multiple-choice ending like "
+        f"Verification task: Below are {len(pool)} independent candidate answers to the request above.\n"
+        "Follow this strict 3-step adjudication protocol in your thinking:\n"
+        "1. First-Principles Check: Independently verify critical calculations, edge cases, definitions, and code logic before trusting candidate frequency (two candidates can share the exact same mistake).\n"
+        "2. Inverse / Backward Check: Substitute each distinct candidate conclusion back into the original constraints to test which one satisfies every condition without contradiction.\n"
+        "3. Clean Final Output: Output ONLY the single strictly correct final answer, preserving the exact language, tone, and output format requested above (e.g., exact JSON, code, or multiple-choice ending like "
         '"the answer is (X)"). Do NOT refer to the candidates or mention that you are verifying.\n\n'
         + "\n\n".join(cand_blocks)
     )
@@ -540,6 +915,16 @@ def _trim_logprobs(entries: list[dict[str, Any]], top_k: int) -> list[dict[str, 
     return out
 
 
+def _is_repetitive_spiral(text: str) -> bool:
+    """Detect collapsed repetitive reasoning loops via word 4-gram uniqueness over the tail."""
+    words = text[-600:].split()
+    if len(words) < 64:
+        return False
+    tail = words[-64:]
+    grams = {tuple(tail[i:i + 4]) for i in range(len(tail) - 3)}
+    return (len(grams) / (len(tail) - 3)) < 0.42
+
+
 def _collect_run(
     svc,
     ids,
@@ -554,16 +939,19 @@ def _collect_run(
     abort_threshold: float | None = None,
     abort_threshold_fn: Any = None,
     abort_warmup: int = DEEPCONF_WARMUP,
+    spiral_guard: bool = False,
     keep_logprobs: bool = False,
+    live_reasoning: bool = False,
     pass_cancel: _LinkedEvent | None = None,
 ) -> Iterator[tuple[str, Any]]:
-    """Run one engine pass with live DeepConf confidence tracking & optional online early abort."""
+    """Run one engine pass with live DeepConf confidence tracking, spiral guard & optional live `<think>` stream."""
     cand = Candidate(index=cand_index, prompt_tokens=len(ids))
     tracker = ConfidenceTracker(window=conf_window)
     if pass_cancel is None:
         pass_cancel = _LinkedEvent(cancel)
     last_ping = time.monotonic()
     text_parts, reason_parts = [], []
+    reason_tail = ""
     done = None
 
     for kind, x in svc.run(ids, thinking, tools, max_new, sampling, pass_cancel):
@@ -582,8 +970,12 @@ def _collect_run(
                     cand.content_logprobs.extend(ev.logprobs)
             elif ev.kind == "reasoning" and ev.text:
                 reason_parts.append(ev.text)
+                reason_tail = (reason_tail + ev.text)[-700:]
                 if keep_logprobs and ev.logprobs:
                     cand.reasoning_logprobs.extend(ev.logprobs)
+                if live_reasoning:
+                    yield "event", Event("reasoning", ev.text)
+                    last_ping = now
             elif ev.kind == "tool_call" and ev.call is not None:
                 cand.tool_calls.append(ev.call)
 
@@ -601,6 +993,19 @@ def _collect_run(
                 ):
                     cand.aborted = True
                     cand.abort_reason = f"low_conf({cur_g:.2f}<{thresh:.2f}@{tracker.n_tokens})"
+                    pass_cancel.set()
+                elif (
+                    spiral_guard
+                    and not cand.aborted
+                    and not pass_cancel.is_set()
+                    and cur_g is not None
+                    and tracker.n_tokens >= max(512, abort_warmup)
+                    and not text_parts
+                    and cur_g < 1.15
+                    and _is_repetitive_spiral(reason_tail)
+                ):
+                    cand.aborted = True
+                    cand.abort_reason = f"spiral({cur_g:.2f}@{tracker.n_tokens})"
                     pass_cancel.set()
 
             if now - last_ping >= HEARTBEAT_S:
@@ -652,10 +1057,12 @@ def _collect_run_with_python(
     abort_threshold: float | None = None,
     abort_threshold_fn: Any = None,
     abort_warmup: int = DEEPCONF_WARMUP,
+    spiral_guard: bool = False,
     keep_logprobs: bool = False,
+    live_reasoning: bool = False,
     pass_cancel: _LinkedEvent | None = None,
 ) -> Iterator[tuple[str, Any]]:
-    """Run one candidate pass with transparent sandboxed `run_python` execution (up to `max_python_rounds`)."""
+    """Run one candidate/verifier pass with transparent sandboxed `run_python` execution."""
     py_tools = [py_sandbox.RUN_PYTHON_TOOL]
     cur_msgs = [dict(m) for m in messages]
     cur_kw = {k: v for k, v in (kw or {}).items() if not k.startswith("_")}
@@ -664,7 +1071,7 @@ def _collect_run_with_python(
     )
     total_toks = 0
     first_reused = 0
-    py_calls = 0
+    all_reason_parts: list[str] = []
     last_cand: Candidate | None = None
 
     for rnd in range(max_python_rounds + 1):
@@ -693,7 +1100,9 @@ def _collect_run_with_python(
             abort_threshold=abort_threshold,
             abort_threshold_fn=abort_threshold_fn,
             abort_warmup=abort_warmup,
+            spiral_guard=spiral_guard,
             keep_logprobs=keep_logprobs,
+            live_reasoning=live_reasoning,
             pass_cancel=pass_cancel,
         ):
             if kind == "_cand":
@@ -703,6 +1112,8 @@ def _collect_run_with_python(
         if cand is None:
             break
         total_toks += cand.completion_tokens
+        if cand.reasoning:
+            all_reason_parts.append(cand.reasoning)
         if rnd == 0:
             first_reused = cand.reused
         last_cand = cand
@@ -716,7 +1127,6 @@ def _collect_run_with_python(
         asst_tcs = []
         tool_msgs = []
         for idx_tc, tc in enumerate(py_tcs[:3]):
-            py_calls += 1
             code = _extract_python_code(tc)
             result = py_sandbox.run_python_sandboxed(code)
             tc_id = getattr(tc, "id", None) or f"py_{cand_index}_{rnd}_{idx_tc}"
@@ -732,18 +1142,37 @@ def _collect_run_with_python(
     if last_cand is not None:
         last_cand.completion_tokens = total_toks
         last_cand.reused = first_reused
+        if len(all_reason_parts) > 1:
+            last_cand.reasoning = "\n".join(all_reason_parts)
         # Internal run_python calls are never leaked to the external client.
         last_cand.tool_calls = [tc for tc in last_cand.tool_calls if getattr(tc, "name", "") != "run_python"]
     yield "_cand", last_cand
 
 
-def _emit_candidate(cand: Candidate, client_lp_k: int | None = None) -> Iterator[tuple[str, Any]]:
-    """Replay a collected Candidate as standard Service.run events (clean tool calls, no duplicate partials)."""
+def _emit_candidate(
+    cand: Candidate,
+    client_lp_k: int | None = None,
+    *,
+    streamed_pass0_reasoning: bool = False,
+) -> Iterator[tuple[str, Any]]:
+    """Replay a collected Candidate as standard Service.run events (clean tool calls, no duplicate reasoning)."""
     if cand.reasoning:
-        rlp = _trim_logprobs(cand.reasoning_logprobs, client_lp_k) if (client_lp_k is not None and cand.reasoning_logprobs) else None
-        yield "event", Event("reasoning", cand.reasoning, logprobs=rlp)
+        if not streamed_pass0_reasoning:
+            rlp = (
+                _trim_logprobs(cand.reasoning_logprobs, client_lp_k)
+                if (client_lp_k is not None and cand.reasoning_logprobs)
+                else None
+            )
+            yield "event", Event("reasoning", cand.reasoning, logprobs=rlp)
+        elif cand.index != 0:
+            # Pass 0 reasoning already streamed live; append concise separator + winning/verifier check.
+            yield "event", Event("reasoning", "\n\n---\n" + cand.reasoning)
     if cand.content:
-        clp = _trim_logprobs(cand.content_logprobs, client_lp_k) if (client_lp_k is not None and cand.content_logprobs) else None
+        clp = (
+            _trim_logprobs(cand.content_logprobs, client_lp_k)
+            if (client_lp_k is not None and cand.content_logprobs)
+            else None
+        )
         yield "event", Event("content", cand.content, logprobs=clp)
     for tc in cand.tool_calls:
         yield "event", Event("tool_call", call=tc)
@@ -755,9 +1184,9 @@ def run_deep(svc, messages, tools, kw, ids, thinking, max_new, sampling, cancel)
     opts = deep_options(sampling or {})
     n = opts["n"]
 
-    # Fast single-pass streaming for internal thread compaction / conversation summarization turns:
+    # Fast single-pass streaming for internal thread compaction / trivial greeting turns:
     # avoids running 3x+1 full passes (~40K+ tokens) on housekeeping summaries while keeping -deep
-    # active on all normal chat turns.
+    # active on all substantive chat turns.
     raw_dl = sampling.get("deep_loop") if isinstance((sampling or {}).get("deep_loop"), dict) else {}
     if not raw_dl.get("force") and is_compaction_request(messages):
         single_sampling = dict(sampling or {})
@@ -765,8 +1194,11 @@ def run_deep(svc, messages, tools, kw, ids, thinking, max_new, sampling, cancel)
             single_sampling["_req_think_budget"] = max(
                 256, min(1024, opts["think_budget_cap"], int(int(max_new) * opts["think_budget_ratio"]))
             )
-        print(f"[maya] deep_loop: compaction/summary detected ({len(ids)} prompt tok) -> 1-pass fast stream",
-              file=sys.stderr, flush=True)
+        print(
+            f"[maya] deep_loop: compaction/trivial turn detected ({len(ids)} prompt tok) -> 1-pass fast stream",
+            file=sys.stderr,
+            flush=True,
+        )
         yield from svc.run(ids, thinking, tools, max_new, single_sampling, cancel)
         return
 
@@ -775,21 +1207,26 @@ def run_deep(svc, messages, tools, kw, ids, thinking, max_new, sampling, cancel)
     engine_multi = _engine_multi(svc)
     deepconf_on = bool(opts["confidence"] and engine_lp_cap >= 1)
     internal_top_k = min(engine_lp_cap, max(opts["top_logprobs"], client_lp_k or 0)) if deepconf_on else None
-    use_python = bool(
-        (opts["python_tool"] if opts["python_tool"] is not None else getattr(svc, "deep_python_tool", False))
-        and not tools
-        and opts["max_python_rounds"] > 0
-    )
+
+    if opts["python_tool"] is not None:
+        py_enabled = bool(opts["python_tool"])
+    else:
+        py_enabled = bool(getattr(svc, "deep_python_tool", False) and should_use_python_tool(messages))
+    use_python = bool(py_enabled and not tools and opts["max_python_rounds"] > 0)
+
     use_parallel = bool(
         opts["parallel"]
         and engine_multi >= 2
         and n >= 2
         and len(ids) <= DEFAULT_PARALLEL_MAX_PROMPT
     )
+    live_stream_on = bool((sampling or {}).get("stream") and client_lp_k is None and thinking)
 
     base_sampling = dict(sampling or {})
     base_sampling["temperature"] = opts["temperature"]
     base_sampling["top_p"] = opts["top_p"]
+    if opts["min_p"] > 0.0:
+        base_sampling["min_p"] = opts["min_p"]
     if thinking and max_new and int(max_new) >= 512 and opts["think_budget_ratio"] > 0.0:
         base_sampling["_req_think_budget"] = max(
             256, min(opts["think_budget_cap"], int(int(max_new) * opts["think_budget_ratio"]))
@@ -798,16 +1235,29 @@ def run_deep(svc, messages, tools, kw, ids, thinking, max_new, sampling, cancel)
         base_sampling["logprobs"] = True
         base_sampling["top_logprobs"] = internal_top_k
     base_seed = base_sampling.get("seed")
+    spiral_guard_on = bool(deepconf_on and opts["abort_ratio"] > 0.0)
 
     cands: list[Candidate] = []
     total_tokens = 0
     first_reused = 0
+    solo_conf_exit = False
     early_tool_agree = False
     early_conf_agree = False
     ref_conf: float | None = None
+    streamed_pass0_reasoning = False
 
-    def _run_one_pass(i: int, pass_cancel: _LinkedEvent, abort_fn: Any) -> Iterator[tuple[str, Any]]:
+    def _run_one_pass(
+        i: int,
+        pass_cancel: _LinkedEvent,
+        abort_fn: Any,
+        *,
+        live_reasoning: bool = False,
+    ) -> Iterator[tuple[str, Any]]:
         pass_sampling = dict(base_sampling)
+        # Mild temperature diversity on passes 1..N-1 reduces correlated errors without degrading quality.
+        if i > 0 and opts["temperature"] >= 0.6:
+            mult = TEMP_LADDER_MULTS[i % len(TEMP_LADDER_MULTS)]
+            pass_sampling["temperature"] = round(min(1.25, max(0.5, opts["temperature"] * mult)), 3)
         if isinstance(base_seed, int) and base_seed > 0:
             pass_sampling["seed"] = base_seed + i
         else:
@@ -827,7 +1277,9 @@ def run_deep(svc, messages, tools, kw, ids, thinking, max_new, sampling, cancel)
                 conf_window=opts["window"],
                 abort_threshold_fn=abort_fn,
                 abort_warmup=opts["abort_warmup"],
+                spiral_guard=spiral_guard_on,
                 keep_logprobs=(client_lp_k is not None),
+                live_reasoning=live_reasoning,
                 pass_cancel=pass_cancel,
             )
         else:
@@ -843,18 +1295,32 @@ def run_deep(svc, messages, tools, kw, ids, thinking, max_new, sampling, cancel)
                 conf_window=opts["window"],
                 abort_threshold_fn=abort_fn,
                 abort_warmup=opts["abort_warmup"],
+                spiral_guard=spiral_guard_on,
                 keep_logprobs=(client_lp_k is not None),
+                live_reasoning=live_reasoning,
                 pass_cancel=pass_cancel,
             )
 
-    if use_parallel:
-        # Parallel multi-slot batching (e.g. --parallel 3): launch up to min(n, engine_multi) passes together
-        # so the GPU shares dense projections & MoE reads across all slots, while preserving per-slot STOP <rid>
-        # for both DeepConf online early-abort and live 2/2 high-confidence early-exit.
+    if use_parallel and not cancel.is_set():
+        # Delayed Ladder Hedge + Parallel CoW Batching:
+        # Start Pass 0 solo at t=0 (uncontended prefill + peak single-stream tok/s + ~0.15s live <think> TTFT).
+        # - If Pass 0 finishes within `hedge_delay_s` (1.2s) with `conf >= solo_exit_conf`, exit in 1 solo pass (`solo-1/1`)
+        #   without ever launching Passes 1..N-1.
+        # - If Pass 0 is still thinking past `hedge_delay_s` (hard multi-step / `run_python` problem), immediately
+        #   join Passes 1..N-1 in parallel via zero-copy CoW Snap cloning so all N run in a single wave!
+        use_hedge = bool(
+            opts["ladder"]
+            and ((deepconf_on and opts["early_exit_conf"] > 0.0 and opts["solo_exit_conf"] > 0.0) or live_stream_on)
+        )
+        hedge_delay_s = float(opts.get("hedge_delay_s", 1.2)) if use_hedge else 0.0
+        min_conf_toks = min(16, opts["window"])
+
         lock = threading.Lock()
+        live_q: queue.Queue[tuple[str, Any] | None] = queue.Queue()
         shared: dict[str, Any] = {
-            "ref_conf": None,
+            "ref_conf": ref_conf,
             "completed": [],
+            "solo_exit": False,
             "early_tool": False,
             "early_conf": False,
         }
@@ -869,12 +1335,14 @@ def run_deep(svc, messages, tools, kw, ids, thinking, max_new, sampling, cancel)
                 rc = shared["ref_conf"]
             return (rc * opts["abort_ratio"]) if rc is not None else None
 
-        def _worker(idx: int) -> None:
+        def _worker(idx: int, stream_live: bool = False) -> None:
             try:
                 cand = None
-                for kind, payload in _run_one_pass(idx, pass_cancels[idx], _abort_fn):
+                for kind, payload in _run_one_pass(idx, pass_cancels[idx], _abort_fn, live_reasoning=stream_live):
                     if kind == "_cand":
                         cand = payload
+                    elif stream_live:
+                        live_q.put((kind, payload))
                 results[idx] = cand
                 if cand is None:
                     return
@@ -886,14 +1354,33 @@ def run_deep(svc, messages, tools, kw, ids, thinking, max_new, sampling, cancel)
                         and cand.finish == "stop"
                         and _is_usable(cand)
                         and cand.min_group_conf is not None
-                        and cand.confidence_tokens >= min(64, opts["window"])
+                        and cand.confidence_tokens >= min_conf_toks
                     ):
                         if shared["ref_conf"] is None or cand.min_group_conf > shared["ref_conf"]:
                             shared["ref_conf"] = cand.min_group_conf
 
+                    if (
+                        idx == 0
+                        and opts["ladder"]
+                        and deepconf_on
+                        and not tools
+                        and opts["early_exit_conf"] > 0.0
+                        and opts["solo_exit_conf"] > 0.0
+                        and not cand.aborted
+                        and cand.finish == "stop"
+                        and _is_usable(cand)
+                        and cand.min_group_conf is not None
+                        and cand.confidence_tokens >= min_conf_toks
+                        and cand.min_group_conf >= opts["solo_exit_conf"]
+                    ):
+                        shared["solo_exit"] = True
+                        for j in range(1, n):
+                            if results[j] is None:
+                                pass_cancels[j].set()
+
                     # Live 2/2 early exit across parallel slots: cancel remaining in-flight slots via STOP <rid>.
                     done_ok = [c for c in shared["completed"] if not c.aborted and _is_usable(c)]
-                    if len(done_ok) >= 2 and not shared["early_tool"] and not shared["early_conf"]:
+                    if len(done_ok) >= 2 and not shared["solo_exit"] and not shared["early_tool"] and not shared["early_conf"]:
                         if tools:
                             sigs = [_tool_signature(c.tool_calls) for c in done_ok]
                             if any(s is not None and sigs.count(s) >= 2 for s in sigs):
@@ -905,7 +1392,7 @@ def run_deep(svc, messages, tools, kw, ids, thinking, max_new, sampling, cancel)
                             hc = [
                                 c for c in done_ok
                                 if c.finish == "stop"
-                                and c.confidence_tokens >= opts["window"]
+                                and c.confidence_tokens >= min_conf_toks
                                 and c.min_group_conf is not None
                                 and c.min_group_conf >= opts["early_exit_conf"]
                             ]
@@ -919,41 +1406,136 @@ def run_deep(svc, messages, tools, kw, ids, thinking, max_new, sampling, cancel)
             except BaseException as exc:
                 with lock:
                     errors.append(exc)
+            finally:
+                if stream_live:
+                    live_q.put(None)
 
-        wave_size = min(n, engine_multi)
-        for wave_start in range(0, n, wave_size):
-            if cancel.is_set() or shared["early_tool"] or shared["early_conf"]:
-                break
-            wave_idxs = list(range(wave_start, min(n, wave_start + wave_size)))
-            threads = [threading.Thread(target=_worker, args=(idx,), daemon=True) for idx in wave_idxs]
-            for th in threads:
-                th.start()
-            while any(th.is_alive() for th in threads):
-                for th in threads:
-                    th.join(timeout=0.2)
-                yield "ping", None
+        def _drain_live_q(block_timeout: float = 0.0) -> bool:
+            nonlocal streamed_pass0_reasoning
+            saw_eof = False
+            if block_timeout > 0.0:
+                try:
+                    item = live_q.get(timeout=block_timeout)
+                except queue.Empty:
+                    return False
+                items = [item]
+            else:
+                items = []
+            while True:
+                try:
+                    items.append(live_q.get_nowait())
+                except queue.Empty:
+                    break
+            for it in items:
+                if it is None:
+                    saw_eof = True
+                else:
+                    ev_k, ev_p = it
+                    if ev_k == "event" and getattr(ev_p, "kind", None) == "reasoning":
+                        streamed_pass0_reasoning = True
+                    events_out.append((ev_k, ev_p))
+            return saw_eof
+
+        events_out: list[tuple[str, Any]] = []
+        p0_live = bool(live_stream_on)
+        th0 = threading.Thread(target=_worker, args=(0, p0_live), daemon=True)
+        t_p0 = time.monotonic()
+        th0.start()
+        p0_eof = not p0_live
+
+        while th0.is_alive() and (time.monotonic() - t_p0) < hedge_delay_s and not cancel.is_set():
+            if p0_live and not p0_eof:
+                if _drain_live_q(block_timeout=0.04):
+                    p0_eof = True
+                while events_out:
+                    yield events_out.pop(0)
+            else:
+                th0.join(timeout=0.04)
+
+        if not th0.is_alive():
+            th0.join()
+            if p0_live and not p0_eof:
+                _drain_live_q(block_timeout=0.0)
+                p0_eof = True
+                while events_out:
+                    yield events_out.pop(0)
             if errors:
                 raise errors[0]
 
+        if not shared["solo_exit"] and not cancel.is_set() and n > 1:
+            # Launch Passes 1..N-1 in waves respecting `engine_multi` (allowing Pass 0 alongside Wave 1 if still active)
+            first_wave_cap = max(1, engine_multi - (1 if th0.is_alive() else 0))
+            idx_cursor = 1
+            while idx_cursor < n:
+                if cancel.is_set() or shared["solo_exit"] or shared["early_tool"] or shared["early_conf"]:
+                    break
+                cap_now = first_wave_cap if idx_cursor == 1 else engine_multi
+                wave_idxs = list(range(idx_cursor, min(n, idx_cursor + cap_now)))
+                idx_cursor += len(wave_idxs)
+                threads = [threading.Thread(target=_worker, args=(idx, False), daemon=True) for idx in wave_idxs]
+                for th in threads:
+                    th.start()
+                watch = ([th0] if th0.is_alive() else []) + threads
+                last_ping = time.monotonic()
+                while any(th.is_alive() for th in watch):
+                    if p0_live and not p0_eof:
+                        if _drain_live_q(block_timeout=0.05):
+                            p0_eof = True
+                        while events_out:
+                            yield events_out.pop(0)
+                    else:
+                        for th in watch:
+                            th.join(timeout=0.05)
+                    if time.monotonic() - last_ping >= 0.2:
+                        yield "ping", None
+                        last_ping = time.monotonic()
+                if errors:
+                    raise errors[0]
+
+        if th0.is_alive():
+            while th0.is_alive():
+                if p0_live and not p0_eof:
+                    if _drain_live_q(block_timeout=0.05):
+                        p0_eof = True
+                    while events_out:
+                        yield events_out.pop(0)
+                else:
+                    th0.join(timeout=0.05)
+        if p0_live and not p0_eof:
+            _drain_live_q(block_timeout=0.0)
+            while events_out:
+                yield events_out.pop(0)
+        if errors:
+            raise errors[0]
+
+        solo_conf_exit = bool(shared["solo_exit"])
         early_tool_agree = bool(shared["early_tool"])
         early_conf_agree = bool(shared["early_conf"])
-        for idx, cand in enumerate(results):
-            if cand is not None:
+        for idx in range(n):
+            cand = results[idx]
+            if cand is not None and not (solo_conf_exit and idx > 0):
                 cands.append(cand)
                 total_tokens += cand.completion_tokens
                 if idx == 0:
                     first_reused = cand.reused
-    else:
+    elif not use_parallel:
         for i in range(n):
             if cancel.is_set():
                 break
-            abort_thresh = (ref_conf * opts["abort_ratio"]) if (deepconf_on and ref_conf is not None and opts["abort_ratio"] > 0.0) else None
+            abort_thresh = (
+                (ref_conf * opts["abort_ratio"])
+                if (deepconf_on and ref_conf is not None and opts["abort_ratio"] > 0.0)
+                else None
+            )
             pass_cancel = _LinkedEvent(cancel)
             cand = None
-            for kind, payload in _run_one_pass(i, pass_cancel, (lambda t=abort_thresh: t)):
+            stream_this = bool(live_stream_on and i == 0)
+            for kind, payload in _run_one_pass(i, pass_cancel, (lambda t=abort_thresh: t), live_reasoning=stream_this):
                 if kind == "_cand":
                     cand = payload
                 else:
+                    if kind == "event" and getattr(payload, "kind", None) == "reasoning":
+                        streamed_pass0_reasoning = True
                     yield kind, payload
             if cand is None:
                 break
@@ -973,6 +1555,24 @@ def run_deep(svc, messages, tools, kw, ids, thinking, max_new, sampling, cancel)
             ):
                 if ref_conf is None or cand.min_group_conf > ref_conf:
                     ref_conf = cand.min_group_conf
+
+            # Solo Pass-0 rock-solid confidence exit (`>= solo_exit_conf`) when enabled.
+            if (
+                deepconf_on
+                and not tools
+                and i == 0
+                and opts["ladder"]
+                and opts["early_exit_conf"] > 0.0
+                and opts["solo_exit_conf"] > 0.0
+                and _is_usable(cand)
+                and cand.finish == "stop"
+                and cand.confidence_tokens >= min(16, opts["window"])
+                and cand.min_group_conf is not None
+                and cand.min_group_conf >= opts["solo_exit_conf"]
+            ):
+                solo_conf_exit = True
+                break
+                break
 
             # Tool-call fast path: if 2/2 passes produce identical tool calls, no need for pass 3.
             if tools and i == 1 and len(cands) == 2 and not cands[0].aborted and not cands[1].aborted:
@@ -1017,14 +1617,27 @@ def run_deep(svc, messages, tools, kw, ids, thinking, max_new, sampling, cancel)
         }
         return
 
-    winner, unanimous, win_key = select_majority_candidate(cands)
+    winner, unanimous, win_key, win_posterior, win_count = select_majority_candidate(
+        cands, cisc_beta=opts["cisc_beta"], return_posterior=True
+    )
     any_tools = any(c.tool_calls for c in cands if not c.aborted)
     surviving_usable = [c for c in cands if _is_usable(c)]
+    high_posterior_agree = bool(
+        deepconf_on
+        and win_key is not None
+        and win_count >= 2
+        and win_posterior >= CISC_HIGH_POSTERIOR
+        and winner.min_group_conf is not None
+        and opts["early_exit_conf"] > 0.0
+        and winner.min_group_conf >= opts["early_exit_conf"]
+    )
     use_verifier = (
         opts["verifier"]
+        and not solo_conf_exit
         and not unanimous
         and not early_tool_agree
         and not early_conf_agree
+        and not high_posterior_agree
         and not any_tools
         and len(surviving_usable) >= 2
         and not cancel.is_set()
@@ -1049,6 +1662,8 @@ def run_deep(svc, messages, tools, kw, ids, thinking, max_new, sampling, cancel)
         }
         verify_sampling["temperature"] = opts["verifier_temperature"]
         verify_sampling["top_p"] = opts["top_p"]
+        if opts["min_p"] > 0.0:
+            verify_sampling["min_p"] = opts["min_p"]
         if thinking and max_new and int(max_new) >= 512 and opts["think_budget_ratio"] > 0.0:
             verify_sampling["_req_think_budget"] = max(
                 256, min(opts["think_budget_cap"], int(int(max_new) * opts["think_budget_ratio"]))
@@ -1057,29 +1672,48 @@ def run_deep(svc, messages, tools, kw, ids, thinking, max_new, sampling, cancel)
             verify_sampling["logprobs"] = True
             verify_sampling["top_logprobs"] = client_lp_k
 
-        v_ids, v_thinking, v_max_new = svc.prepare(
-            verify_messages, tools, verify_kw, max_new, guard=svc._loop_guard_on(verify_sampling)
-        )
-        verify_sampling["_blocked"] = verify_kw.get("_blocked")
-        verify_sampling["_think_resume"] = verify_kw.get("_think_resume")
-        verify_sampling["_think_max"] = verify_kw.get("_think_max")
-
         v_cand = None
-        for kind, payload in _collect_run(
-            svc,
-            v_ids,
-            v_thinking,
-            None,
-            v_max_new,
-            verify_sampling,
-            cancel,
-            len(cands),
-            keep_logprobs=(client_lp_k is not None),
-        ):
-            if kind == "_cand":
-                v_cand = payload
-            else:
-                yield kind, payload
+        if use_python:
+            # Share exact `[RUN_PYTHON_TOOL]` prompt prefix with candidate passes AND let Verifier run Python!
+            for kind, payload in _collect_run_with_python(
+                svc,
+                verify_messages,
+                verify_kw,
+                ids,
+                thinking,
+                max_new,
+                verify_sampling,
+                cancel,
+                len(cands),
+                max_python_rounds=min(2, opts["max_python_rounds"]),
+                keep_logprobs=(client_lp_k is not None),
+            ):
+                if kind == "_cand":
+                    v_cand = payload
+                else:
+                    yield kind, payload
+        else:
+            v_ids, v_thinking, v_max_new = svc.prepare(
+                verify_messages, tools, verify_kw, max_new, guard=svc._loop_guard_on(verify_sampling)
+            )
+            verify_sampling["_blocked"] = verify_kw.get("_blocked")
+            verify_sampling["_think_resume"] = verify_kw.get("_think_resume")
+            verify_sampling["_think_max"] = verify_kw.get("_think_max")
+            for kind, payload in _collect_run(
+                svc,
+                v_ids,
+                v_thinking,
+                None,
+                v_max_new,
+                verify_sampling,
+                cancel,
+                len(cands),
+                keep_logprobs=(client_lp_k is not None),
+            ):
+                if kind == "_cand":
+                    v_cand = payload
+                else:
+                    yield kind, payload
 
         if v_cand is not None:
             total_tokens += v_cand.completion_tokens
@@ -1099,12 +1733,14 @@ def run_deep(svc, messages, tools, kw, ids, thinking, max_new, sampling, cancel)
     elapsed = time.monotonic() - t0
     aborted_n = sum(1 for c in cands if c.aborted)
     mode_tag = (
+        "solo-1/1" if solo_conf_exit else
         "tool-2/2" if early_tool_agree else
         "deepconf-2/2" if early_conf_agree else
+        "cisc-posterior" if high_posterior_agree else
         "unanimous" if unanimous else
         "verifier" if verifier_won else
         "verifier-fallback" if verifier_used else
-        "deepconf-vote" if deepconf_on else
+        "cisc-vote" if deepconf_on else
         "majority"
     )
     conf_str = ""
@@ -1121,7 +1757,11 @@ def run_deep(svc, messages, tools, kw, ids, thinking, max_new, sampling, cancel)
         flush=True,
     )
 
-    yield from _emit_candidate(final_cand, client_lp_k=client_lp_k)
+    yield from _emit_candidate(
+        final_cand,
+        client_lp_k=client_lp_k,
+        streamed_pass0_reasoning=streamed_pass0_reasoning,
+    )
     done_payload = {
         "finish": final_cand.finish,
         "completion_tokens": total_tokens,

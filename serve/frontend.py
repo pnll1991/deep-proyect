@@ -174,7 +174,9 @@ class ChatTemplate:
             level = kwargs.pop("reasoning_effort", None)
             level = name or level
             kwargs.pop("thinking_mode", None)
-            if off:
+            if level == "minimal":   # (its template's own 0.1, not off: effort_kwargs reads it off for the others)
+                kwargs["reasoning_effort"] = level
+            elif off:
                 kwargs["reasoning_effort"] = "none"
             elif level in INKLING_EFFORT:
                 kwargs["reasoning_effort"] = level
@@ -1373,13 +1375,23 @@ class InklingRewriter:
 
     MARKS = (INK_THINK, INK_TEXT, INK_CALL, INK_MODEL, INK_END, INK_EOS) + INK_OTHER_TEXT
 
-    def __init__(self, thinking: bool = True):
+    def __init__(self, thinking: bool = True, stream: bool = False):
         self.buf = ""
         self.mode = "lead"           # lead (before any segment) | think | text | name | call | between
         self.open = thinking         # the parser is in its reasoning state (it starts there when thinking)
+        self.stream_on = stream      # stream tool_start / tool_args incrementally when OutputParser.stream_tools=True
         self.name = ""
         self.body = ""
         self.repaired = 0            # calls read from the loose shapes (_loose)
+        self.streamed_calls = 0      # calls that went out as they were written (_stream)
+        self._reset_stream()
+
+    def _reset_stream(self):
+        self.sp = 0                  # how much of self.body the streaming scan has consumed
+        self.st = "head"             # head -> akey -> acolon -> aval -> astr -> ... -> after | off | broken
+        self.streamed = False        # <tool_call>NAME has gone out: the call is being streamed
+        self.akey = ""               # the argument whose value comes next
+        self.esc = False             # (astr) the last character was a backslash
 
     def feed(self, text: str) -> str:
         self.buf += text
@@ -1404,7 +1416,7 @@ class InklingRewriter:
             return ""
         if self.mode == "call":
             self.body += s
-            return ""
+            return self._stream() if self.stream_on else ""
         if self.mode == "lead":      # (no segment opened: a model that answers plainly)
             self.mode = "text" if s.strip() else "lead"
             return (self._close() + s) if self.mode == "text" else ""
@@ -1431,20 +1443,129 @@ class InklingRewriter:
             return ""
         if m == INK_CALL:
             self.mode, self.body = "call", ""
+            self._reset_stream()
             return ""
-        out = self._call() if self.mode == "call" else ""
+        out = self._end_call(final=False) if self.mode == "call" else ""
         self.mode = "between"          # <|end_message|> / the end of sampling: the segment is over
         return out
 
     def finish(self) -> str:
         """The end of the answer: a mark's partial text held back is text; a call still open goes out as far as it is
-        whole (an unfinished one as its text)."""
+        whole (an unfinished one as its text - or, already streaming, left open for OutputParser.finish)."""
         rest, self.buf = self.buf, ""
         out = self._text(rest)
         if self.mode == "call":
-            out += self._call()
+            out += self._end_call(final=True)
             self.mode = "between"
         return out
+
+    _ARGS_OPEN = re.compile(r'\s*,\s*"args"\s*:\s*\{')
+    _STR = re.compile(r'"(?:[^"\\]|\\.)*"')
+    _WS = " \t\r\n"
+
+    def _stream(self) -> str:
+        b, out = self.body, []
+        dec = json.JSONDecoder()
+        while True:
+            if self.st == "head":
+                m = self._HEAD.match(b)
+                if m is None:
+                    if len(b) > 256 or (b.lstrip() and not b.lstrip().startswith("{")):
+                        self.st = "off"
+                    return ""
+                a = self._ARGS_OPEN.match(b, m.end())
+                if a is None:
+                    if len(b) - m.end() > 32:
+                        self.st = "off"
+                    return ""
+                name = json.loads('"' + m.group(1) + '"') or self.name.strip()
+                if not name:
+                    self.st = "off"
+                    return ""
+                out.append(self._close() + CALL_START + name)
+                self.streamed, self.sp, self.st = True, a.end(), "akey"
+                self.streamed_calls += 1
+            elif self.st == "akey":
+                while self.sp < len(b) and (b[self.sp] in self._WS or b[self.sp] == ","):
+                    self.sp += 1
+                if self.sp >= len(b):
+                    break
+                if b[self.sp] == "}":
+                    self.sp += 1
+                    self.st = "after"
+                    break
+                k = self._STR.match(b, self.sp)
+                if k is None:
+                    if b[self.sp] != '"':
+                        self.st = "broken"
+                    break
+                try:
+                    self.akey = json.loads(k.group())
+                except ValueError:
+                    self.st = "broken"
+                    break
+                self.sp, self.st = k.end(), "acolon"
+            elif self.st == "acolon":
+                while self.sp < len(b) and b[self.sp] in self._WS:
+                    self.sp += 1
+                if self.sp >= len(b):
+                    break
+                if b[self.sp] != ":":
+                    self.st = "broken"
+                    break
+                self.sp, self.st = self.sp + 1, "aval"
+            elif self.st == "aval":
+                while self.sp < len(b) and b[self.sp] in self._WS:
+                    self.sp += 1
+                if self.sp >= len(b):
+                    break
+                head = ARG_KEY + self.akey + ARG_KEY_END + ARG_VAL
+                if b[self.sp] == '"':
+                    out.append(head + '"')
+                    self.sp, self.st, self.esc = self.sp + 1, "astr", False
+                    continue
+                try:
+                    v, e = dec.raw_decode(b, self.sp)
+                except ValueError:
+                    break
+                j = e
+                while j < len(b) and b[j] in self._WS:
+                    j += 1
+                if j >= len(b) or b[j] not in ",}":
+                    break
+                out.append(head + json.dumps(v, ensure_ascii=False).replace("<", "\\u003c") + ARG_VAL_END)
+                self.sp, self.st = e, "akey"
+            elif self.st == "astr":
+                j, esc = self.sp, self.esc
+                while j < len(b):
+                    c = b[j]
+                    if esc:
+                        esc = False
+                    elif c == "\\":
+                        esc = True
+                    elif c == '"':
+                        break
+                    j += 1
+                out.append(b[self.sp:j].replace("<", "\\u003c"))
+                self.esc = esc
+                if j >= len(b):
+                    self.sp = j
+                    break
+                out.append('"' + ARG_VAL_END)
+                self.sp, self.st = j + 1, "akey"
+            else:
+                break
+        return "".join(out)
+
+    def _end_call(self, final: bool) -> str:
+        if not self.streamed:
+            return self._call()
+        out = self._stream()
+        if final:
+            return out
+        if self.st == "astr":
+            out += '"' + ARG_VAL_END
+        return out + CALL_END
 
     # The call's JSON as Inkling-2-Mini sometimes writes it: {"name":"read_file"args":{...}} - the comma and the quote
     # before "args" left out (its own top pick there on some prompts, llama.cpp's too: llama.cpp's chat endpoint hides
@@ -1514,7 +1635,7 @@ class OutputParser:
         # DeepSeek-V4.1's tool calls, read as GLM's (DsmlRewriter); MiniMax-M3.1's the same way (MinimaxRewriter):
         # both send JSON values, so the parser takes them without the tools' schemas
         self.dsml = DsmlRewriter() if dsml else MinimaxRewriter(tools) if minimax else \
-            InklingRewriter(thinking) if inkling else None   # (Inkling 2: its typed segments, InklingRewriter)
+            InklingRewriter(thinking, stream=stream_tools) if inkling else None   # (Inkling 2: its typed segments, InklingRewriter)
         self.buf = ""
         self._call_resume = 0        # where the CALL_END search in call state resumes (see _feed)
         self.lead = False

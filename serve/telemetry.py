@@ -429,14 +429,28 @@ class _Nvml:
     # (a passively cooled Tesla has no fan to read - not asked here; its power, PCIe link and throughput calls can be
     #  missing or answer NOT_SUPPORTED on an old board: None, as any call that does not answer 0)
     def _readings(self):
-        return (("temp", lambda: self._uint("nvmlDeviceGetTemperature", ctypes.c_uint(0))),        # NVML_TEMPERATURE_GPU
-                ("power", lambda: self._scaled("nvmlDeviceGetPowerUsage", 1000.0)),
-                ("power_limit", lambda: self._scaled("nvmlDeviceGetEnforcedPowerLimit", 1000.0)),
-                ("pcie_gen", lambda: self._uint("nvmlDeviceGetCurrPcieLinkGeneration")),        # drops at idle
-                ("pcie_gen_max", lambda: self._uint("nvmlDeviceGetMaxPcieLinkGeneration")),
-                ("pcie_width", lambda: self._uint("nvmlDeviceGetCurrPcieLinkWidth")),
-                ("pcie_rx_mb", lambda: self._scaled("nvmlDeviceGetPcieThroughput", 1024.0, ctypes.c_uint(1))),  # KB/s
-                ("pcie_tx_mb", lambda: self._scaled("nvmlDeviceGetPcieThroughput", 1024.0, ctypes.c_uint(0))))
+        # Cache static limits and skip heavy 20ms RM-locking nvmlDeviceGetPcieThroughput polls unless
+        # MAYA_NVML_PCIE_THROUGHPUT=1 is explicitly requested (avoids CUDA Graph launch micro-stalls & P8 wakeups).
+        if not hasattr(self, "_static_limits"):
+            self._static_limits = (
+                self.safe("power_limit", lambda: self._scaled("nvmlDeviceGetEnforcedPowerLimit", 1000.0)),
+                self.safe("pcie_gen_max", lambda: self._uint("nvmlDeviceGetMaxPcieLinkGeneration")),
+            )
+        plim, pgen_max = self._static_limits
+        base = (
+            ("temp", lambda: self._uint("nvmlDeviceGetTemperature", ctypes.c_uint(0))),        # NVML_TEMPERATURE_GPU
+            ("power", lambda: self._scaled("nvmlDeviceGetPowerUsage", 1000.0)),
+            ("power_limit", lambda: plim),
+            ("pcie_gen", lambda: self._uint("nvmlDeviceGetCurrPcieLinkGeneration")),        # drops at idle
+            ("pcie_gen_max", lambda: pgen_max),
+            ("pcie_width", lambda: self._uint("nvmlDeviceGetCurrPcieLinkWidth")),
+        )
+        if os.environ.get("MAYA_NVML_PCIE_THROUGHPUT", "").strip().lower() in ("1", "true", "yes", "on"):
+            return base + (
+                ("pcie_rx_mb", lambda: self._scaled("nvmlDeviceGetPcieThroughput", 1024.0, ctypes.c_uint(1))),
+                ("pcie_tx_mb", lambda: self._scaled("nvmlDeviceGetPcieThroughput", 1024.0, ctypes.c_uint(0))),
+            )
+        return base
 
     def read(self):
         out = {}
