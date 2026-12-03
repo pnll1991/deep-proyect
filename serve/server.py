@@ -4635,7 +4635,7 @@ class Service:
                 if crossed:
                     lp_wait.clear()
             return evs
-        emb = getattr(self.embeddings, "path", None)
+        emb = (sampling or {}).get("_embeddings") or getattr(self.embeddings, "path", None)
         # Identity token: only a DONE line replaces engine.last, so a request that died, errored or was
         # disconnected must not have the PREVIOUS request's decode figures recorded as its own.
         engine_last0 = getattr(self.engine, "last", None)
@@ -5005,8 +5005,10 @@ class Service:
             finish = "disconnect"
             raise
         finally:
-            if emb:
+            if emb and not (sampling or {}).get("_keep_embeddings"):
                 Path(emb).unlink(missing_ok=True)
+                if getattr(self.embeddings, "path", None) == emb:
+                    self.embeddings.path = None
             book = None                                 # (the savings' count: after the lock, it writes a file)
             with self.status_lock:
                 self.current_requests.discard(stat)

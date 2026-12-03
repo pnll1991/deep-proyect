@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+import os
 import threading
 from types import SimpleNamespace
 import unittest
@@ -29,6 +30,7 @@ class FakeService:
         self.calls = []
         self.prepare_calls = []
         self.aborted_passes = []
+        self.embeddings = threading.local()
         self._lock = threading.Lock()
         if engine_logprobs is not None or engine_multi:
             info = {"logprobs": engine_logprobs} if engine_logprobs is not None else {}
@@ -42,45 +44,64 @@ class FakeService:
         return [1, 2, 3], True, max_new
 
     def run(self, ids, thinking, tools, max_new, sampling, cancel):
-        with self._lock:
-            idx = len(self.calls)
-            self.calls.append({"ids": ids, "tools": tools, "sampling": dict(sampling or {})})
-            step = self.scripted[idx]
-        emitted_tokens = 0
-        # Optional multi-chunk stream for testing online early abort mid-generation
-        if "chunks" in step:
-            for ch_kind, ch_text, ch_lp in step["chunks"]:
-                if cancel.is_set():
-                    self.aborted_passes.append((idx, emitted_tokens))
-                    yield "done", {
-                        "finish": "cancel",
-                        "completion_tokens": emitted_tokens,
-                        "prompt_tokens": len(ids),
-                        "reused": 0,
-                    }
-                    return
-                emitted_tokens += len(ch_lp or []) or 1
-                yield "event", Event(ch_kind, ch_text, logprobs=ch_lp)
+        emb = (sampling or {}).get("_embeddings") or getattr(self.embeddings, "path", None)
+        emb_exists = bool(emb and os.path.exists(emb))
+        try:
+            with self._lock:
+                idx = len(self.calls)
+                self.calls.append({
+                    "ids": ids,
+                    "tools": tools,
+                    "sampling": dict(sampling or {}),
+                    "emb": emb,
+                    "emb_exists": emb_exists,
+                })
+                step = self.scripted[idx]
+            if emb and not emb_exists:
+                raise ValueError("cannot read the pictures' file")
+            emitted_tokens = 0
+            # Optional multi-chunk stream for testing online early abort mid-generation
+            if "chunks" in step:
+                for ch_kind, ch_text, ch_lp in step["chunks"]:
+                    if cancel.is_set():
+                        self.aborted_passes.append((idx, emitted_tokens))
+                        yield "done", {
+                            "finish": "cancel",
+                            "completion_tokens": emitted_tokens,
+                            "prompt_tokens": len(ids),
+                            "reused": 0,
+                        }
+                        return
+                    emitted_tokens += len(ch_lp or []) or 1
+                    yield "event", Event(ch_kind, ch_text, logprobs=ch_lp)
+                yield "done", {
+                    "finish": step.get("finish", "stop"),
+                    "completion_tokens": step.get("tokens", emitted_tokens),
+                    "prompt_tokens": len(ids),
+                    "reused": 0,
+                }
+                return
+
+            if step.get("reasoning"):
+                yield "event", Event("reasoning", step["reasoning"], logprobs=step.get("reasoning_lp"))
+            if step.get("content"):
+                yield "event", Event("content", step["content"], logprobs=step.get("content_lp"))
+            for tc in step.get("tool_calls", []):
+                yield "event", Event("tool_call", call=tc)
             yield "done", {
                 "finish": step.get("finish", "stop"),
-                "completion_tokens": step.get("tokens", emitted_tokens),
+                "completion_tokens": step.get("tokens", 10),
                 "prompt_tokens": len(ids),
                 "reused": 0,
             }
-            return
-
-        if step.get("reasoning"):
-            yield "event", Event("reasoning", step["reasoning"], logprobs=step.get("reasoning_lp"))
-        if step.get("content"):
-            yield "event", Event("content", step["content"], logprobs=step.get("content_lp"))
-        for tc in step.get("tool_calls", []):
-            yield "event", Event("tool_call", call=tc)
-        yield "done", {
-            "finish": step.get("finish", "stop"),
-            "completion_tokens": step.get("tokens", 10),
-            "prompt_tokens": len(ids),
-            "reused": 0,
-        }
+        finally:
+            if emb and not (sampling or {}).get("_keep_embeddings"):
+                try:
+                    os.unlink(emb)
+                except FileNotFoundError:
+                    pass
+                if getattr(self.embeddings, "path", None) == emb:
+                    self.embeddings.path = None
 
 
 class DeepLoopTests(unittest.TestCase):
@@ -456,6 +477,48 @@ class DeepLoopTests(unittest.TestCase):
         j1 = deep_loop.Candidate(index=0, content='```json\n{"b": 2, "a": [1, 3]}\n```')
         j2 = deep_loop.Candidate(index=1, content='{"a":[1,3],"b":2}')
         self.assertEqual(deep_loop.extract_consensus_key(j1), deep_loop.extract_consensus_key(j2))
+
+    def test_multimodal_geni_embeddings_preserved_across_passes(self):
+        import tempfile
+        # 1) Sequential mode (>114K or engine_multi=1): Pass 0 must NOT unlink `.sve` before Pass 1 & 2!
+        with tempfile.NamedTemporaryFile(suffix=".sve", delete=False) as tf:
+            tf.write(b"SVE1dummy")
+            sve_seq = tf.name
+        svc_seq = FakeService([
+            {"content": "ans A", "tokens": 10},
+            {"content": "ans B", "tokens": 10},
+            {"content": "ans A", "tokens": 10},
+            {"content": "verified ans A", "tokens": 10},
+        ], engine_logprobs=20, engine_multi=0)
+        svc_seq.embeddings.path = sve_seq
+        out_seq = list(deep_loop.run_deep(
+            svc_seq, [{"role": "user", "content": "See screenshot"}], None, {}, [1, 2], True, 256,
+            {"model": "inkling-2-mini-deep"}, threading.Event()
+        ))
+        self.assertEqual(len(svc_seq.calls), 4)
+        self.assertTrue(all(c["emb_exists"] for c in svc_seq.calls[:3]))
+        self.assertFalse(os.path.exists(sve_seq))  # Cleaned up after run_deep finishes!
+        self.assertTrue(any(k == "done" for k, _ in out_seq))
+
+        # 2) Parallel mode (engine_multi=3): worker threads must inherit `_embeddings` despite threading.local()!
+        with tempfile.NamedTemporaryFile(suffix=".sve", delete=False) as tf:
+            tf.write(b"SVE1dummy")
+            sve_par = tf.name
+        svc_par = FakeService([
+            {"reasoning": "r0", "reasoning_lp": _mk_lp_entries(16, -4.5), "content": "ans (C)", "tokens": 20},
+            {"reasoning": "r1", "reasoning_lp": _mk_lp_entries(16, -4.6), "content": "ans (D)", "tokens": 20},
+            {"reasoning": "r2", "reasoning_lp": _mk_lp_entries(16, -4.8), "content": "ans (C)", "tokens": 20},
+            {"content": "verified ans (C)", "tokens": 10},
+        ], engine_logprobs=20, engine_multi=3)
+        svc_par.embeddings.path = sve_par
+        out_par = list(deep_loop.run_deep(
+            svc_par, [{"role": "user", "content": "See screenshot"}], None, {}, [1, 2], True, 256,
+            {"model": "inkling-2-mini-deep", "deep_loop": {"window": 8}}, threading.Event()
+        ))
+        self.assertGreaterEqual(len(svc_par.calls), 3)
+        self.assertTrue(all(c["emb"] == sve_par and c["emb_exists"] for c in svc_par.calls[:3]))
+        self.assertFalse(os.path.exists(sve_par))
+        self.assertTrue(any(k == "done" for k, _ in out_par))
 
 
 if __name__ == "__main__":

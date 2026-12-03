@@ -32,6 +32,7 @@ from dataclasses import dataclass, field
 import json
 import math
 import os
+from pathlib import Path
 import queue
 import re
 import sys
@@ -54,7 +55,7 @@ DEFAULT_MAX_SNIPPET_CHARS = 2400
 DEFAULT_MAX_REASONING_CHARS = 800
 DEFAULT_THINK_BUDGET_RATIO = 0.75
 DEFAULT_THINK_BUDGET_CAP = 3072
-DEFAULT_PARALLEL_MAX_PROMPT = 98304
+DEFAULT_PARALLEL_MAX_PROMPT = 114688
 DEFAULT_MAX_PYTHON_ROUNDS = 2
 HEARTBEAT_S = 2.0
 
@@ -1082,6 +1083,12 @@ def _collect_run_with_python(
                 cur_msgs, round_tools, cur_kw, max_new, guard=svc._loop_guard_on(sampling)
             )
         round_sampling = dict(sampling)
+        cur_emb = getattr(getattr(svc, "embeddings", None), "path", None)
+        if cur_emb:
+            round_sampling["_embeddings"] = cur_emb
+        else:
+            round_sampling.pop("_embeddings", None)
+        round_sampling.pop("_keep_embeddings", None)
         round_sampling["_blocked"] = cur_kw.get("_blocked")
         round_sampling["_think_resume"] = cur_kw.get("_think_resume")
         round_sampling["_think_max"] = cur_kw.get("_think_max")
@@ -1180,6 +1187,23 @@ def _emit_candidate(
 
 def run_deep(svc, messages, tools, kw, ids, thinking, max_new, sampling, cancel) -> Iterator[tuple[str, Any]]:
     """DeepConf + Best-of-N + Verifier generator matching `Service.run`'s `(kind, payload)` contract."""
+    emb_local = getattr(svc, "embeddings", None)
+    initial_emb = (sampling or {}).get("_embeddings") or (getattr(emb_local, "path", None) if emb_local is not None else None)
+    own_emb = bool(initial_emb and not (sampling or {}).get("_keep_embeddings"))
+    if own_emb and emb_local is not None and getattr(emb_local, "path", None) == initial_emb:
+        emb_local.path = None
+    try:
+        yield from _run_deep_inner(svc, messages, tools, kw, ids, thinking, max_new, sampling, cancel, initial_emb)
+    finally:
+        if own_emb and initial_emb:
+            Path(initial_emb).unlink(missing_ok=True)
+            if emb_local is not None and getattr(emb_local, "path", None) == initial_emb:
+                emb_local.path = None
+
+
+def _run_deep_inner(
+    svc, messages, tools, kw, ids, thinking, max_new, sampling, cancel, initial_emb=None
+) -> Iterator[tuple[str, Any]]:
     t0 = time.monotonic()
     opts = deep_options(sampling or {})
     n = opts["n"]
@@ -1190,6 +1214,9 @@ def run_deep(svc, messages, tools, kw, ids, thinking, max_new, sampling, cancel)
     raw_dl = sampling.get("deep_loop") if isinstance((sampling or {}).get("deep_loop"), dict) else {}
     if not raw_dl.get("force") and is_compaction_request(messages):
         single_sampling = dict(sampling or {})
+        if initial_emb:
+            single_sampling["_embeddings"] = initial_emb
+            single_sampling["_keep_embeddings"] = True
         if thinking and max_new and int(max_new) >= 512 and opts["think_budget_ratio"] > 0.0:
             single_sampling["_req_think_budget"] = max(
                 256, min(1024, opts["think_budget_cap"], int(int(max_new) * opts["think_budget_ratio"]))
@@ -1223,6 +1250,9 @@ def run_deep(svc, messages, tools, kw, ids, thinking, max_new, sampling, cancel)
     live_stream_on = bool((sampling or {}).get("stream") and client_lp_k is None and thinking)
 
     base_sampling = dict(sampling or {})
+    if initial_emb:
+        base_sampling["_embeddings"] = initial_emb
+        base_sampling["_keep_embeddings"] = True
     base_sampling["temperature"] = opts["temperature"]
     base_sampling["top_p"] = opts["top_p"]
     if opts["min_p"] > 0.0:
@@ -1657,6 +1687,7 @@ def run_deep(svc, messages, tools, kw, ids, thinking, max_new, sampling, cancel)
             k: v for k, v in (sampling or {}).items()
             if k not in (
                 "_prefill", "_blocked", "_think_resume", "_think_max", "_req_think_budget",
+                "_embeddings", "_keep_embeddings",
                 "stop", "stop_sequences", "seed", "logprobs", "top_logprobs",
             )
         }
