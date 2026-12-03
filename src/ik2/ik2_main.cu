@@ -6734,12 +6734,14 @@ int main(int argc, char** argv) {
         auto alloc_fresh_page = [&](int exclude_slot) -> int {
             while (free_pages.empty() && evict_idle_slot(exclude_slot)) {}
             if (free_pages.empty()) {
-                for (int s = 0; s < g_parallel && free_pages.empty(); ++s) {
-                    if (s == exclude_slot) continue;
-                    for (auto& sn : slots[s].snaps) {
-                        if (sn.pos >= 0) {
-                            clear_snap(sn);
-                            if (!free_pages.empty()) break;
+                for (int pass = 0; pass < 2 && free_pages.empty(); ++pass) {
+                    for (int s = 0; s < g_parallel && free_pages.empty(); ++s) {
+                        if (pass == 0 && s == exclude_slot) continue;
+                        for (auto& sn : slots[s].snaps) {
+                            if (sn.pos >= 0) {
+                                clear_snap(sn);
+                                if (!free_pages.empty()) break;
+                            }
                         }
                     }
                 }
@@ -6755,6 +6757,10 @@ int main(int argc, char** argv) {
             const int old_p = slots[s].pages[(size_t) lp];
             if (page_ref[(size_t) old_p] <= 1) return true;
             const int new_p = alloc_fresh_page(s);
+            if (page_ref[(size_t) old_p] <= 1) {
+                if (new_p >= 0) release_page(new_p);
+                return true;
+            }
             if (new_p < 0) return false;
             const size_t page_b = (size_t) k::kKvPageSize * KD * kv_elem_b;
             for (int vis = 0; vis < (int) M.V.size(); ++vis) {
@@ -7191,17 +7197,36 @@ int main(int argc, char** argv) {
                 }
                 if (wait_inflight_pf) break;
 
-                // CoW-aware backpressure check: full shared pages [0 .. best_reuse / 256 - 1] need 0 new pages;
-                // only uncached suffix pages + at most 1 CoW tail page + 1 decode page are required!
+                // CoW-aware backpressure check: only pages actively held by BUSY slots (or the retained
+                // shared prefix pages of `cand`) are un-evictable; all pages held solely by idle slots
+                // and/or `Snap`s (even when `page_ref >= 2` across idle slots + snaps!) are reclaimable.
                 const int prompt_pages = ((int) cand.ids.size() + k::kKvPageSize - 1) / k::kKvPageSize;
                 const int full_shared_pages = best_reuse > 0 ? (best_reuse / k::kKvPageSize) : 0;
                 const int new_pages_needed = std::max(0, prompt_pages - full_shared_pages) + (active.empty() ? 0 : 1);
-                int avail = (int) free_pages.size();
+                std::vector<uint8_t> pinned((size_t) g_kv_total_pages, 0);
                 for (int s = 0; s < g_parallel; ++s) {
-                    if (slots[s].busy) continue;
+                    if (!slots[s].busy) continue;
                     for (int p : slots[s].pages)
-                        if (page_ref[(size_t) p] == 1) ++avail;
+                        if (p >= 0 && p < g_kv_total_pages) pinned[(size_t) p] = 1;
                 }
+                if (full_shared_pages > 0) {
+                    const std::vector<int>* shared_src = nullptr;
+                    if (best_mode == -2 || best_mode == -3) {
+                        shared_src = &slots[best_s].pages;
+                    } else if (best_mode == 0 && best_snap_i >= 0) {
+                        shared_src = &slots[best_src_s].snaps[(size_t) best_snap_i].pages;
+                    }
+                    if (shared_src) {
+                        const int n_sh = std::min(full_shared_pages, (int) shared_src->size());
+                        for (int i = 0; i < n_sh; ++i) {
+                            const int p = (*shared_src)[(size_t) i];
+                            if (p >= 0 && p < g_kv_total_pages) pinned[(size_t) p] = 1;
+                        }
+                    }
+                }
+                int pinned_cnt = 0;
+                for (int p = 0; p < g_kv_total_pages; ++p) pinned_cnt += pinned[(size_t) p];
+                const int avail = g_kv_total_pages - pinned_cnt;
                 if (avail < new_pages_needed) {
                     if (!active.empty()) break;   // wait for an active request to free pages
                     auto rq = std::move(waiting.front());
