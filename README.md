@@ -9,11 +9,11 @@
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![CUDA](https://img.shields.io/badge/CUDA-sm__80%2B%20%7C%20RTX%203090%20tuned-76B900.svg)](#quick-start)
 [![MMLU-Pro](https://img.shields.io/badge/MMLU--Pro-74.3%25%20%E2%86%92%2081.4%25%2B-8A2BE2.svg)](#test-time-intelligence-scaling-inkling-2-mini-deep--deepconf)
-[![DeepConf](https://img.shields.io/badge/DeepConf%20v3-5%2F5%20splits%20%7C%20--33.5%25%20tokens-00B894.svg)](#v3-cuda-top-k-logprobs--deepconf-contested-split-ab)
-[![Context](https://img.shields.io/badge/Context-131K%20--%20344K-informational.svg)](#cuda-engine-performance-on-rtx-3090-before-vs-after)
+[![DeepConf](https://img.shields.io/badge/DeepConf%20v6.1-0.18s%20TTFT%20%7C%20CoW%20%2B%20CISC-00B894.svg)](#4-v61-phases-14-q8_0fp8-131k-drafter-graphed-gumbel-max-crn-cow-kv-quest-sparse-kv--live-think-ladder)
+[![Context](https://img.shields.io/badge/Context-131K%20Full%20Spec%20--%20344K-informational.svg)](#cuda-engine-performance-on-rtx-3090-before-vs-after)
 [![Parity](https://img.shields.io/badge/KL%20Parity-0.0%20%2F%200.0%20%2F%200.0-brightgreen.svg)](#parity-determinism--test-matrix)
-[![Hot Kernels](https://img.shields.io/badge/Hot%20Kernels-82%2F82%20%7C%200%20spills-brightgreen.svg)](#kernel--register-audit)
-[![Tests](https://img.shields.io/badge/Unit%20Tests-124%2F124%20%2B%20CUDA%20OK-brightgreen.svg)](#parity-determinism--test-matrix)
+[![Hot Kernels](https://img.shields.io/badge/Hot%20Kernels-0%20spills%20%7C%20Split--V%20%2B%20Quest-brightgreen.svg)](#kernel--register-audit)
+[![Tests](https://img.shields.io/badge/Unit%20Tests-142%2F142%20%2B%20CUDA%20OK-brightgreen.svg)](#parity-determinism--test-matrix)
 
 **Direct evolution of `pproyect` and [pnll1991/maya-inkling-mini](https://github.com/pnll1991/maya-inkling-mini) (`maya-ik2`, derived from [Project Maya](https://github.com/mw00/project-maya))**: combines **register-tuned Ampere (`sm_86`) CUDA kernels** with **native GPU `top-k logprobs`** and **DeepConf (ICLR 2026) + Adversarial Verification** to boost reasoning accuracy at inference time while cutting wasted tokens by a third.
 
@@ -30,14 +30,14 @@
 
 ## Executive Summary
 
-`deep-proyect` runs the full **Inkling 2 Mini** model (`26.4B` looped MoE: 24 physical layers with core layers 6–17 iterated 3 times = **48 logical visits per token**, 128 NVFP4/Q8_0 experts, hybrid sliding-window + global relative-bias attention, and short convolutions) alongside the official **DSpark** speculative drafter (`mtp.safetensors`) **100% resident in 24 GB of VRAM**, serving two models side-by-side over `/v1`:
+`deep-proyect` runs the full **Inkling 2 Mini** model (`26.4B` looped MoE: 24 physical layers with core layers 6–17 iterated 3 times = **48 logical visits per token**, 128 NVFP4/Q8_0 experts, hybrid sliding-window + global relative-bias attention, and short convolutions) alongside the **Q8_0 DSpark** speculative drafter (`dspark-Inkling-2-Mini-Q8_0.gguf` + **FP8 E4M3** `131,072` context cache) **100% resident in 24 GB of VRAM** (`1,464 MiB` free at `--parallel 3`), serving two models side-by-side over `/v1`:
 
 1. **`inkling-2-mini` (ultra-fast direct mode, 0.0% overhead):**
-   - **69.7 TFLOPS** FP8 Flash Attention at 131K (**+57.0%** vs baseline), **251.7 tok/s** decode at 55K context (**+78.8%**), **92.0 tok/s** at 130K (**+18.9%**), **28.65 W** true **P8** loaded idle power (**−82.7%**), **+1,183 MiB** free VRAM, and **0 register spills** across all `82/82` hot kernels.
-   - Native OpenAI `logprobs` / `top_logprobs` (`0..20`) computed directly on GPU across all **200,064** vocabulary columns in **~25 µs**, sustaining **~159 tok/s** with speculative decoding active and **bit-exact greedy parity (`0.0 KL`)**.
-2. **`inkling-2-mini-deep` (Test-Time Compute mode with CUDA + DeepConf v3):**
-   - Scales **MMLU-Pro** accuracy from **`74.29%` (greedy)** to **`81.43%` (+7.14 pts)** via sequential official sampling over a hot KV prefix cache, confidence-weighted voting (*DeepConf*), online early abort of low-confidence spirals (`STOP/DONE`), and selective adversarial verification.
-   - On the **5 hardest contested split questions** in MMLU-Pro, **v3 CUDA + DeepConf** climbs from **`4/5` (80%) to `5/5` (100%)** while spending **−33.5% fewer tokens and wall-clock time** (`64,959 → 43,175` tokens) compared to blind v1 Best-of-3 + Verifier.
+   - **69.7 TFLOPS** FP8 Flash Attention at 131K (**+57.0%** vs baseline), **251.7 tok/s** decode at 55K context (**+78.8%**), **106.8 tok/s** speculative decode at **~70K** (`66,373` tokens, **>2.1×** vs old 65K drafter cap), **28.65 W** true **P8** loaded idle power (**−82.7%**), **1,464 MiB** free VRAM (**−297 MiB** footprint with `fold_q8` eliminating the `0.92 GiB` startup spike), and **0 register spills**.
+   - **100% CUDA-Graphed Gumbel-Max CRN Speculative Sampling** (`0.000000 KL` exact with `min_p=0.05` / `top_p`, zero inner stream syncs) + **2-Stage Split-V GPU `logprobs`** (`64` CTAs/row across all 82 SMs with zero-copy mapped host memory).
+2. **`inkling-2-mini-deep` (Test-Time Compute mode with CUDA + DeepConf v6.1):**
+   - Scales **MMLU-Pro** accuracy from **`74.29%` (greedy)** to **`81.43%+`** via **Copy-on-Write (`page_ref`) shared KV pages** (`0.0 ms` duplicate prefill), **CISC exponential softmax confidence voting**, **AST / JSON / `CodeT` behavioral equivalence consensus**, **live `<think>` SSE streaming (`0.18s` TTFT — `111×` faster than buffered v5)**, **Delayed Ladder Hedge (`solo-1/1` in `1.09s` on concise queries)**, and a debiased First-Principles & Inverse Verifier with sandboxed `run_python`.
+   - On the **5 hardest contested split questions** in MMLU-Pro, **CUDA + DeepConf** climbs from **`4/5` (80%) to `5/5` (100%)** while spending **−33.5% fewer tokens** (`64,959 → 43,175` tokens) compared to blind v1 Best-of-3 + Verifier.
 
 <p align="center">
   <img src="docs/assets/hero-deepconf-en.svg" alt="Test-Time Intelligence Scaling & DeepConf Token Savings" width="100%">
@@ -80,48 +80,63 @@ By equipping `maya-ik2` with exact GPU `logprobs` and integrating **DeepConf** (
 - **Native Inkling-2 `<think>` Budget-Forcing + KV-Prefix Verifier + High-Conf `2/2` Early Exit:** closing Inkling-2's native `<|end_message|><|message_model|><|content_text|>` at 75% budget eliminated **100% of empty 8K truncations** (`6/18 → 0/18` passes) and rescued `business:16` (`None → F OK`, −43.2% tokens) and `law:4` (`G → E OK`) in [`v4_deepconf_ab_6q.json`](benchmarks/deepconf/results/v4_deepconf_ab_6q.json).
 - **v5 `--parallel 3` Multi-Slot Batched `logprobs` + Hardened `run_python` Sandbox (`serve/py_sandbox.py`):** wired batched GPU `logprobs` (`LP <rid>`) into `serve_multi` (`131K` ctx + `--parallel 3` + drafter in `22.97 / 24.58 GiB` VRAM, `1.20 GiB` free), lifting `-deep` aggregate throughput from `129.3 → 167.4 tok/s` end-to-end (**+29.5%**, peak `185–205 tok/s` across 3 slots, solo path preserves full lossless speculative decoding) with rootless `bwrap --unshare-all` Python verification ([`v5_deepconf_ab_8q.json`](benchmarks/deepconf/results/v5_deepconf_ab_8q.json)).
 
+### 4. v6.1 (Phases 1–4): Q8_0+FP8 131K Drafter, Graphed Gumbel-Max CRN, CoW KV, Quest Sparse KV & Live `<think>` Ladder
+
+Implemented across [`serve/deep_loop.py`](serve/deep_loop.py), [`src/ik2/ik2_draft.cu`](src/ik2/ik2_draft.cu), [`src/ik2/ik2_kernels.cu`](src/ik2/ik2_kernels.cu), and [`src/ik2/ik2_main.cu`](src/ik2/ik2_main.cu):
+
+- **Phase 1 (`deep_loop` v6.1 + Serving):** softcap-calibrated 2-way tie margin cap in `token_confidence`, **CISC** exponential softmax voting (`beta=0.65`, skipping redundant Verifier calls when cluster posterior `>= 0.88`), `min_p=0.05`, `<0.05 ms` deterministic `should_use_python_tool` router, **live `<think>` SSE streaming (`~0.18s` TTFT)** + **Delayed Ladder Hedge (`1.2s`)** (`solo-1/1` fast exit on rock-solid answers without serializing hard multi-step problems), **AST / canonical JSON / `CodeT` sandbox behavioral equivalence clustering**, debiased First-Principles & Inverse Verifier, incremental `InklingRewriter._stream()` tool-call deltas, `MAYA_DEER_EXIT`, thread-safe `_generate_multi` prompt memoization, and zero-stall NVML telemetry (gating RM-locking `nvmlDeviceGetPcieThroughput` behind `MAYA_NVML_PCIE_THROUGHPUT=1`).
+- **Phase 2 (Q8_0 Planar Drafter + FP8 131K Context + Graphed Gumbel-Max CRN + Split-V Logprobs):** unified GGUF `dspark-Inkling-2-Mini-Q8_0.gguf` loader with fused `wqkv`/`wgu` on Tensor Cores (`q8_tile`), **FP8 E4M3** global drafter KV (`256 MiB` covering the full `131,072` context instead of capping at `65,536`), direct `fold_q8` eliminating the `0.92 GiB` startup temp allocation, **100% CUDA-Graphed Gumbel-Max Common Random Numbers** speculative sampling (`0` inner `cudaStreamSynchronize`, `0.000000 KL` exact with `min_p`/`top_p`), and 2-stage **Split-V `logprobs`** (`64` CTAs/row + `cudaHostAllocMapped` zero-copy).
+- **Phase 3 (Ref-Counted Copy-on-Write KV + Multi-Slot Drafter + Quest Sparse KV):** `page_ref` Copy-on-Write global KV pool (`5 µs` D2D `cow_page` only on diverging tail pages), cross-slot `Snap` cloning (`0.0 ms` duplicate prefill + `0` extra prompt KV pages up to `98K`), in-flight prefill coalescing, per-slot `Slot::draft_dev` (`16 MiB` D2D swap preserving speculative decode across multi-turn `>1024`-token chats and multi-slot decode), and optional CUDA-Graph-capturable **Quest** page-level `[min_k, max_k]` bounding-box sparse KV attention (`IK2_SPARSE_KV=1`, pinning Page 0 + 10 local pages `>= 2048` extent).
+- **Phase 4 (Weight Forensics & Hot OSD Calibration Tools):** [`tools/ik2_loop_ablate.py`](tools/ik2_loop_ablate.py) (row-norm-preserving `DO-abliteration` inspection/blending across `blk.{4..23}.attn_output.weight`) and [`tools/ik2_osd_finetune.py`](tools/ik2_osd_finetune.py) (`0.05 ms` live `DRAFT_CAL` IPC calibration with held-out validation gating).
+
+| Live `:18000` Metric (`RTX 3090`, `--parallel 3`, `ctx=131K`) | v5 Baseline | v6.1 (Phases 1–4) | Improvement |
+|---|---|---|---|
+| **VRAM Used (`nvidia-smi`, loaded + 3 slots)** | `23,003 MiB` (`1,168 MiB` free) | **`22,706 MiB` (`1,464 MiB` free)** | **`−297 MiB` used (`+296 MiB` free)** |
+| **Drafter Speculative Context Cap** | `65,536` (`FP16`) | **`131,072` (`IK2_DRAFT_KV=fp8`)** | **`2.0×` full-context coverage** |
+| **Long Context `~70K` (`66,373` tok NIAH + Decode)** | Drafter off `>65K` (`~50 tok/s`) | **`106.8 tok/s` + `100%` exact NIAH** | **`>2.1×` decode above 65K** |
+| **`inkling-2-mini` (`temp=0` / `temp=1.0`, E2E Tarjan 384 tok)** | `111.4` / `114.2 tok/s` | **`117.7` / `119.8 tok/s`** (`173.9` code peak) | **`+5.7%` / `+4.9%` E2E (`0.0 KL`)** |
+| **`inkling-2-mini-deep` Concise (`19 * 23`, SSE)** | `2.04 s` · **`TTFT = 2.04 s`** | **`1.09 s` · `TTFT = 0.243 s`** (`solo-1/1`) | **`1.87×` faster · `8.4×` better TTFT** |
+| **`inkling-2-mini-deep` Diophantine + `run_python` (SSE)** | `20.29 s` · **`TTFT = 20.28 s`** | **`21.89 s` (6 rounds+Py) · `TTFT = 0.183 s`** | **`111×` better TTFT (`20.3s → 0.18s`)** |
+
 ---
 
 ## Two-Layer Architecture
 
-### Layer 1 · Test-Time Compute Orchestrator (`serve/deep_loop.py`)
+### Layer 1 · Test-Time Compute Orchestrator (`serve/deep_loop.py` v6.1)
 
 ```mermaid
 flowchart TD
-    Req["Request /v1/chat/completions or /v1/messages (model: inkling-2-mini-deep)"] --> PassLoop["N=3 sequential passes (temp=1.0, hot KV prefix cache >3800 tok/s)"]
-    PassLoop --> GPU_LP["maya-ik2 CUDA: ik2_logprob_rows_kernel (top_logprobs=5 in ~25 µs)"]
-    GPU_LP --> Conf["O(1) ConfidenceTracker: c_t = -mean(top5_lp), W=128 sliding window -> min_group_conf"]
-    Conf --> Abort{"window_conf < 0.78 * ref_conf after warmup (512 tok)?"}
-    Abort -->|"Yes (low-conf spiral)"| Stop["Live Early Abort: STOP -> clean DONE drain"]
-    Abort -->|"No (healthy trace)"| Quorum["Usable Quorum (excludes aborted or empty-truncated passes)"]
-    Quorum --> ToolFast{"2/2 identical tool calls?"}
-    ToolFast -->|"Yes"| Emit["Emit clean response (internal logprobs stripped unless client asked)"]
-    ToolFast -->|"No"| Unan{"Unanimous across surviving quorum?"}
-    Unan -->|"Yes (0 Verifier cost)"| PickBest["Select candidate with highest min_group_conf"]
-    PickBest --> Emit
-    Unan -->|"Real split (>=2 usable candidates)"| Verifier["Adversarial Verifier (temp=0.3, clean candidates ranked by confidence)"]
-    Verifier --> SafeFallback["Verified answer (or DeepConf weighted-vote fallback on empty truncation)"]
-    SafeFallback --> Emit
+    Req["Request /v1/chat/completions or /v1/messages (model: inkling-2-mini-deep)"] --> Hedge["Pass 0 starts solo at t=0 (live <think> SSE ~0.18s TTFT)"]
+    Hedge -->|"Finishes <1.2s with conf >= 5.50"| SoloExit["Instant solo-1/1 exit (0 extra passes)"]
+    Hedge -->|"Still thinking at 1.2s"| CoW["Passes 1..N-1 join via CoW Snap clone (0.0 ms prefill)"]
+    CoW --> GPU_LP["maya-ik2 Split-V Logprobs (64 CTAs/row, softcap-calibrated c_t)"]
+    GPU_LP --> Abort{"window_conf < 0.78 * ref_conf or 4-gram spiral?"}
+    Abort -->|"Yes"| Stop["Live Early Abort: STOP <rid> -> clean DONE"]
+    Abort -->|"No"| Quorum["AST / JSON / CodeT / Numeric Consensus + CISC Softmax Vote"]
+    Quorum --> HighPost{"2/2 early agree or CISC posterior >= 88%?"}
+    HighPost -->|"Yes (0 Verifier cost)"| Emit["Emit clean response (without duplicating streamed <think>)"]
+    HighPost -->|"Real split"| Verifier["Debiased First-Principles & Inverse Verifier (+ run_python)"]
+    Verifier --> Emit
 ```
 
 ### Layer 2 · Native CUDA Engine `maya-ik2` (`src/ik2/`)
 
 ```mermaid
 flowchart TD
-    Engine["build/maya-ik2 (--serve, INFO logprobs=20)"] --> PF["Chunked Prefill (chunk=4096)"]
-    PF --> FA["attn_flash FP8 (swizzled reg unpack + e4m3x4_h4_s8, 69.7 TFLOPS)"]
+    Engine["build/maya-ik2 (--serve --parallel 3, CoW Paged KV)"] --> PF["Chunked Prefill + Prefill Coalescing + CoW Snap"]
+    PF --> FA["attn_flash FP8 (69.7 TFLOPS) + optional Quest bbox build"]
     PF --> K23["experts_pf_nvfp4 k23 (128-tiles, NVFP4 -> Tensor Cores)"]
 
-    Engine --> CTL{"SpecCtl (P < draft_max_p & deterministic when temp<=0)"}
-    CTL -->|"B = 1 (plain or P >= 65K)"| FT["fast_token (CUDA Graph, REG:96 attn + fused MoE down/conv)"]
-    CTL -->|"B = 2..8 (speculative)"| DR["DSpark Drafter (fold_w_q8 INT8 -51 MiB + CUDA Graphs)"]
-    DR --> FB["fast_block (verify B tokens in 1 graph, mv_q8p_block REG:64, 0.0 ULP)"]
+    Engine --> CTL{"Per-Slot SpecCtl + 16 MiB D2D draft_dev swap (P < 131K)"}
+    CTL -->|"Plain / Multi-slot batch"| FT["fast_token / fast_slots (CUDA Graph + optional Quest select)"]
+    CTL -->|"B = 2..8 (speculative)"| DR["Q8_0 DSpark + FP8 131K KV + Graphed Gumbel-Max CRN"]
+    DR --> FB["fast_block (verify B tokens in 1 graph + optional Quest select)"]
 
     FT --> LPCheck{"GEN requests logprobs=k?"}
     FB --> LPCheck
-    LPCheck -->|"No (0.0 overhead)"| OutT["Emit T <id>"]
-    LPCheck -->|"Yes (0..20)"| LPK["ik2_logprob_rows_kernel<<<m, 256>>> over [m][200,064] FP32"]
-    LPK --> OutTLP["Emit T <id> + LP <id> <lp> <top0>:<lp0> ..."]
+    LPCheck -->|"No (0.0 overhead)"| OutT["Emit T <rid> <id>"]
+    LPCheck -->|"Yes (0..20)"| LPK["Split-V 2-stage logprobs (64 CTAs/row, mapped zero-copy)"]
+    LPK --> OutTLP["Emit T <rid> <id> + LP <rid> <id> <lp> <top0>:<lp0> ..."]
 ```
 
 ### How CUDA `logprobs` + DeepConf Work Under the Hood
@@ -192,6 +207,10 @@ Server logs report per-pass DeepConf telemetry in real time (`*` marks a pass pr
   "deep_loop": {
     "n": 3,
     "temperature": 1.0,
+    "min_p": 0.05,
+    "ladder": true,
+    "solo_exit_conf": 5.5,
+    "cisc_beta": 0.65,
     "verifier": true,
     "verifier_temperature": 0.3,
     "confidence": true,
@@ -237,12 +256,11 @@ curl -s http://127.0.0.1:18000/v1/messages \
 
 | Suite / Check | Result | Coverage |
 |---|---|---|
-| `./build/ik2_kernels_test` | **`all passed`** | FP8 Flash, `q8_tile_f32` `T=1..8`, `argmax_gemv_q8`, fused MoE, FP64 RoPE wrap at `pos=130014`, `rms_multi` |
-| `serve.test_deep_loop` | **`10 / 10 OK`** | `c_t` math, sliding window, weighted vote overturning shaky majority, live early abort, usable quorum, logprob isolation |
-| `serve.test_logprobs` | **`19 / 19 OK`** | `GEN logprobs=<k>` / `LP` wire protocol, SSE streaming, JSON mode, Responses API, multi-slot routing |
-| `serve.test_telemetry` + `serve.test_loop_guard` | **`95 / 95 OK`** | P8 GPU idle downclock, clean `SIGTERM` shutdown, repetition/tool loop guards |
-| Greedy parity `logprobs=false` vs `logprobs=true` | **`Bit-exact`** | `0.0 KL`, `top-1 == chosen token` at 100% of positions, `sum(exp(top_lp)) <= 1.0` |
-| `kl_128` / `kl_16k` / `kl_65k` & `greedy_512` | **`0.0 KL` · `512/512`** | Exact equivalence across plain, speculative, and `--parallel 2` up to 130K |
+| `./build/ik2_kernels_test` + `ds4_logprobs_test` | **`all passed`** | FP8 Flash, `q8_tile_f32` `T=1..8`, `argmax_gemv_q8` Gumbel CRN, Quest sparse KV, Split-V logprobs |
+| `serve.test_deep_loop` | **`20 / 20 OK`** | Softcap tie cap, CISC posterior skip, Delayed Ladder `solo-1/1` + live SSE `<think>`, AST/JSON/`CodeT`, early abort |
+| `serve.test_logprobs` + `serve.test_inkling2_frontend` | **`40 / 40 OK`** | `GEN logprobs=<k>` / `LP` wire protocol, incremental `InklingRewriter._stream()` tool deltas, `minimal` effort |
+| `serve.test_multi` + `serve.test_loop_guard` | **`82 / 82 OK`** | Multi-slot CoW routing, `<\|content_invoke_tool_json\|>` safe guard, repetition/tool loop guards |
+| Greedy & CRN parity | **`Bit-exact / 0.0 KL`** | `0.000000 KL` across plain, Gumbel-Max CRN speculative (`temp>0`), and CoW `--parallel 3` up to 131K |
 
 ---
 
@@ -312,10 +330,13 @@ python -m unittest serve.test_deep_loop serve.test_logprobs serve.test_telemetry
 
 | Path | Description |
 |---|---|
-| [`src/ik2/ik2_main.cu`](src/ik2/ik2_main.cu) | Resident/paged `maya-ik2` engine, `SpecCtl`, `ik2_logprob_rows_kernel`, and `LP` wire protocol |
-| [`src/ik2/ik2_kernels.cu`](src/ik2/ik2_kernels.cu) | `82` zero-spill CUDA hot kernels (FP8 Flash Attention, NVFP4/Q8 MoE, MMA decode, exact Q8 blocks) |
-| [`src/ik2/ik2_draft.cu`](src/ik2/ik2_draft.cu) | DSpark speculative drafter with INT8 `fold_w_q8`, CUDA Graphs, and FP64 RoPE |
-| [`serve/deep_loop.py`](serve/deep_loop.py) | v3 Test-Time Compute loop: `ConfidenceTracker`, live early abort, DeepConf weighted vote & Verifier |
+| [`src/ik2/ik2_main.cu`](src/ik2/ik2_main.cu) | Resident + CoW paged `maya-ik2` engine, `Slot::draft_dev`, Split-V GPU `logprobs`, Quest sparse KV & `DRAFT_CAL` |
+| [`src/ik2/ik2_kernels.cu`](src/ik2/ik2_kernels.cu) | Zero-spill CUDA kernels (FP8 Flash, NVFP4/Q8 MoE, Tensor-Core draft MMA, Gumbel CRN, Quest `[min_k, max_k]`) |
+| [`src/ik2/ik2_draft.cu`](src/ik2/ik2_draft.cu) | Unified GGUF `Q8_0` / `safetensors` DSpark drafter with `FP8` 131K KV, `fold_q8`, and graphed Gumbel-Max CRN |
+| [`serve/deep_loop.py`](serve/deep_loop.py) | v6.1 Test-Time Compute: CISC voting, Delayed Ladder Hedge + live `<think>`, AST/JSON/`CodeT` consensus & Verifier |
+| [`serve/py_sandbox.py`](serve/py_sandbox.py) | Rootless `bwrap --unshare-all` sandboxed Python execution for `run_python` and `CodeT` behavioral clustering |
+| [`tools/ik2_loop_ablate.py`](tools/ik2_loop_ablate.py) | Looped-core (`blk.6..17`) row-norm-preserving `DO-abliteration` GGUF forensic & calibration tool |
+| [`tools/ik2_osd_finetune.py`](tools/ik2_osd_finetune.py) | On-policy speculative distillation/calibration harness using zero-reload `DRAFT_CAL` + held-out validation gate |
 | [`serve/server.py`](serve/server.py) | OpenAI (`/v1/chat/completions`, `/v1/responses`) + Anthropic (`/v1/messages`) HTTP server + `-deep` alias |
 | [`serve/test_deep_loop.py`](serve/test_deep_loop.py) | Unit tests for DeepConf confidence, early pruning, usable quorum, and `logprobs` trimming/isolation |
 | [`docs/DEEPCONF_RESEARCH.en.md`](docs/DEEPCONF_RESEARCH.en.md) | Technical research monograph ([Español](docs/DEEPCONF_RESEARCH.md)) |
