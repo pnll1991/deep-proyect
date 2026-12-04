@@ -303,6 +303,11 @@ TOOL_NUDGES = 3         # notes (tool_note) before the server stops running it: 
 TOOL_BLOCK = TOOL_REPS + TOOL_NUDGES - 1   # (made this many times: TOOL_NUDGES notes went by, unheeded)
 BLOCK_HEAT = 0.15       # each blocked attempt in one answer after the first: the temperature this much higher ...
 BLOCK_HEAT_MAX = 1.5    # ... up to this (off its track: the same call again and again is the model's surest path)
+BLOCK_MAX_TRIES = 6     # hard cap on blocked-call retries within one answer so a turn can never spin to max_tokens
+ANY_ARGS = "*"          # wildcard args_key: blocks any variant of a tool stuck in a repeated-preamble loop
+STUCK_PREAMBLE_MIN = 24 # repeated non-empty assistant prose of at least this length alongside the same tool
+STUCK_TINY_RESULT = 160 # tool results at or below this length count as trivial/no-op in a stuck-preamble loop
+_NOOP_CMD_RE = re.compile(r"^\s*(?:echo|printf|true|:)\b", re.IGNORECASE)
 
 
 class ToolRepeat(NamedTuple):
@@ -359,7 +364,7 @@ def _gist_memo(result: str) -> str:
 
 
 def _tool_calls(messages: list[dict]) -> list[tuple]:
-    """(name, arguments, result, gist) of each tool call since the user's last message (one that says more than
+    """(name, arguments, result, gist, say) of each tool call since the user's last message (one that says more than
     "continue"), in order."""
     calls, pending = [], []
     for m in messages:
@@ -367,13 +372,49 @@ def _tool_calls(messages: list[dict]) -> list[tuple]:
         if role == "user" and not go_on(m):    # the user spoke: what came before is not this loop
             calls, pending = [], []
         elif role == "assistant":
-            pending = [((c.get("function") or c).get("name"), args_key((c.get("function") or c).get("arguments")))
+            say = _key(_text(m.get("content")))
+            pending = [((c.get("function") or c).get("name"), args_key((c.get("function") or c).get("arguments")), say)
                        for c in m.get("tool_calls") or []]
         elif role == "tool" and pending:        # results answer the calls in their order
-            name, args = pending.pop(0)
+            name, args, say = pending.pop(0)
             result = _same(m.get("content"))
-            calls.append((name, args, result, _gist(result)))
+            calls.append((name, args, result, _gist(result), say))
     return calls
+
+
+def _is_trivial_call(c: tuple) -> bool:
+    """True when a call has tiny output (<= STUCK_TINY_RESULT) or runs a trivial no-op command (echo/printf/true)."""
+    if len(c[2]) <= STUCK_TINY_RESULT:
+        return True
+    try:
+        args = json.loads(c[1])
+    except ValueError:
+        args = None
+    if isinstance(args, dict):
+        cmd = args.get("command") or args.get("cmd")
+        if isinstance(cmd, str) and _NOOP_CMD_RE.match(cmd):
+            return True
+    return False
+
+
+def _stuck_preamble_times(window: list[tuple], c: tuple) -> int:
+    """Count repeated-preamble + same-tool loops in `window` even when the model tweaks command arguments between turns
+    (e.g., repeating 'I have all the data I need. Let me give the final answer now.' + bash('echo ...'))."""
+    say = c[4] if len(c) > 4 else ""
+    if len(say) < STUCK_PREAMBLE_MIN or "sleep" in c[1]:
+        return 0
+    same = [x for x in window if x[0] == c[0] and (x[4] if len(x) > 4 else "") == say]
+    if len(same) < TOOL_REPS:
+        return 0
+    trivial_or_same_gist = sum(1 for x in same if _is_trivial_call(x) or x[3] == c[3])
+    if trivial_or_same_gist >= TOOL_REPS:
+        return trivial_or_same_gist
+    run = 0
+    for x in reversed(window):
+        if x[0] != c[0] or (x[4] if len(x) > 4 else "") != say:
+            break
+        run += 1
+    return run if run >= TOOL_REPS + 1 else 0
 
 
 def _times(window: list[tuple], c: tuple) -> int:
@@ -395,36 +436,47 @@ def _times(window: list[tuple], c: tuple) -> int:
 def tool_repeat(messages: list[dict]) -> ToolRepeat | None:
     """The template messages (frontend.openai_to_messages / anthropic_to_messages) of a request that ends with tool
     results: is the last call one the model made TOOL_REPS times among its last TOOL_WINDOW since the user's last
-    message, with the same arguments, and got the same result each time (_times)?  A command run again after an edit
-    gives another result, a poll that finally changes another one too: neither counts."""
+    message, with the same arguments, and got the same result each time (_times), or stuck repeating the same assistant
+    preamble with the same tool (_stuck_preamble_times)?"""
     if not messages or messages[-1].get("role") != "tool":
         return None
     calls = _tool_calls(messages)
     if not calls:
         return None
-    times = _times(calls[-TOOL_WINDOW:], calls[-1])
+    window = calls[-TOOL_WINDOW:]
+    times = max(_times(window, calls[-1]), _stuck_preamble_times(window, calls[-1]))
     return ToolRepeat(str(calls[-1][0]), times) if times >= TOOL_REPS else None
 
 
 def tool_blocked(messages: list[dict]) -> dict[tuple[str, str], ToolRepeat]:
     """The calls this request's answer may not make again, by (name, args_key(arguments)): each made TOOL_BLOCK times
-    among the last TOOL_WINDOW since the user's last message with the same arguments and result (_times) - the notes
-    after TOOL_REPS of them did not stop it.  The model may still run anything else, these too with other arguments."""
+    among the last TOOL_WINDOW since the user's last message with the same arguments and result (_times) - or stuck
+    repeating the same assistant preamble with the same tool (_stuck_preamble_times -> (name, ANY_ARGS))."""
     window = _tool_calls(messages)[-TOOL_WINDOW:]
-    out = {}
+    out: dict[tuple[str, str], ToolRepeat] = {}
     for c in window:
         t = _times(window, c)
-        if t >= TOOL_BLOCK and t > out.get(c[:2], ToolRepeat("", 0)).times:
-            out[c[:2]] = ToolRepeat(str(c[0]), t)
-    return {(str(k[0]), k[1]): v for k, v in out.items()}
+        k = (str(c[0]), c[1])
+        if t >= TOOL_BLOCK and t > out.get(k, ToolRepeat("", 0)).times:
+            out[k] = ToolRepeat(str(c[0]), t)
+        st = _stuck_preamble_times(window, c)
+        wk = (str(c[0]), ANY_ARGS)
+        if st >= TOOL_BLOCK and st > out.get(wk, ToolRepeat("", 0)).times:
+            out[wk] = ToolRepeat(str(c[0]), st)
+    return out
+
+
+def _fmt_args(args: str, n: int = 120) -> str:
+    return "(repeated loop, any arguments)" if args == ANY_ARGS else _short(args, n)
 
 
 def blocked_note(blocked: dict) -> str:
     """The message after a user's "continue" when calls are blocked: which ones, before the model writes them."""
-    names = "; ".join(f"`{k[0]}` {_short(k[1])} ({v.times} runs, the same result)" for k, v in blocked.items())
+    names = "; ".join(f"`{k[0]}` {_fmt_args(k[1])} ({v.times} runs, the same result)" for k, v in blocked.items())
     return (f"[The server's loop guard, not the user: these calls are blocked and will not run, they keep giving the "
             f"same result: {names}. Keep working on the task with something else - another command, another file, "
-            "another part of the problem.]")
+            "another part of the problem - or write your complete final answer directly to the user without calling "
+            "any tool.]")
 
 
 def _short(args: str, n: int = 120) -> str:
@@ -441,17 +493,18 @@ def block_note(rep: ToolRepeat) -> str:
     """The message after a blocked call's result: firmer than tool_note, since that one went unheeded."""
     return (f"[The server's loop guard, not the user: you have been told {TOOL_NUDGES} times that `{rep.name}` with "
             "these arguments gives nothing new, and it is now blocked: it will not run again in this answer. Do not "
-            "write it again. Keep working on the task, but change something real - other arguments, another command or "
-            "tool, another file, another part of the problem.]")
+            "write it again. Either take a genuinely different step - another tool, another file, another part of the "
+            "problem - or write your complete final answer directly to the user right now with NO tool call.]")
 
 
 STEERS = (   # the start of the model's own thinking after a blocked call (block_steer), one after another
     "The server blocked `{name}` {args}: it already ran {times} times with the same result, so running it again "
-    "cannot show anything new. I will not write that call again. A different next step:",
-    "Blocked again - that exact call will never run, however I write it. I have to change what I do, not repeat it. "
-    "Something I have not tried yet:",
-    "That call is blocked for good. Concretely, instead of it I will now",
-    "Not that call. Looking at the problem from another side, the next thing to check is",
+    "cannot show anything new. I will not write that call again. Either I have enough information to write the complete "
+    "final answer directly without calling any tool, or I need a genuinely different step:",
+    "Blocked again - that call will never run, however I write it. I must stop calling it and either output the full "
+    "final answer directly to the user with no tool call, or try something completely different:",
+    "That call is blocked for good. Concretely, instead of calling it I will now",
+    "Not that call. Without calling `{name}`, I will now write the direct answer or check something new:",
 )
 
 
@@ -459,7 +512,7 @@ def block_steer(rep: ToolRepeat, args: str, tries: int) -> str:
     """The first words of the model's thinking after its `tries`-th blocked attempt in this answer: written for it in
     the prompt (the client never sees them), so it goes on from a step away from the call, not back to it - worded
     differently each time.  The model is never stopped: it goes on until it does something else."""
-    return STEERS[min(tries, len(STEERS)) - 1].format(name=rep.name, times=rep.times, args=_short(args, 160)) + " "
+    return STEERS[min(tries, len(STEERS)) - 1].format(name=rep.name, times=rep.times, args=_fmt_args(args, 160)) + " "
 
 
 def block_sampling(sampling: dict | None, tries: int) -> dict:
@@ -476,13 +529,14 @@ def block_sampling(sampling: dict | None, tries: int) -> dict:
 NOTES = (    # tool_note's wording, one after another: the same words each time are easy to read past
     "[The server's loop guard, not the user: `{name}` has now run {times} times since the user's last message with "
     "these same arguments and given this same result. Running it again will not show anything new. Do not repeat it: "
-    "use what you already have and keep working on the task with a different step.]",
+    "use what you already have - either take a different step, or write your complete final answer directly to the "
+    "user without calling any tool.]",
     "[Loop guard (the server, not the user): that was `{name}` again - {times} runs, identical arguments, identical "
-    "output. The output is not going to change. Pick something else: a different command, a different file, a test "
-    "that can actually fail, a part of the code you have not read yet.]",
+    "output. The output is not going to change. Either pick something genuinely different (a different command, file, "
+    "or tool), or give your complete final answer directly right now with NO tool call.]",
     "[Server loop guard, last warning: `{name}` with these arguments has given the same result {times} times. One more "
-    "identical call will be blocked and not run. Stop checking this; act on what it already told you and keep "
-    "working on the task.]",
+    "identical call will be blocked and not run. Stop calling this; if you already have the answer, write the full "
+    "final answer directly to the user without any tool call, otherwise take a genuinely different step.]",
 )
 
 
@@ -686,8 +740,9 @@ def stops_short(text: str, seen: set[str] = frozenset()) -> bool:
     return not any(u.strip() and not talk(u) and _key(u) not in seen for u, _ in _units(text, "content"))
 
 
-KEEP_NOTE = ("[The server's loop guard, not the user: do not stop here, the task is not done. Keep working on it: "
-             "take the next concrete step - a command, a file to read or change, a test - one you have not run yet.]")
+KEEP_NOTE = ("[The server's loop guard, not the user: do not stop here with nothing new. Either take the next concrete "
+             "step you have not tried yet (a new command, file, or test), or write the complete final answer directly "
+             "to the user now.]")
 KEEP_STEERS = (
     "The task is not done, so I keep going. The next concrete step I have not taken yet:",
     "Still not done. Something concrete I can do right now that I have not done:",

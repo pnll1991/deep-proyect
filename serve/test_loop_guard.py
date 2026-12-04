@@ -955,6 +955,25 @@ class ToolBlock(unittest.TestCase):
         svc.prepare(msgs, tools, kw, 100, guard=False)
         self.assertIsNone(kw["_blocked"])
 
+    def test_stuck_preamble_loop_with_varying_args(self):
+        from serve.frontend import openai_to_messages
+        preamble = "I have all the data I need. Let me give the final answer now."
+        req = {"messages": [{"role": "user", "content": "find free mods"}],
+               "tools": [{"type": "function", "function": {"name": "bash", "parameters": {}}}]}
+        for i, cmd in enumerate(('echo "a"', 'echo "b"', 'echo "c"', 'echo "d"', 'echo "e"')):
+            req["messages"] += [
+                {"role": "assistant", "content": preamble, "tool_calls": [
+                    {"id": f"c{i}", "type": "function", "function": {"name": "bash", "arguments": json.dumps({"command": cmd})}}]},
+                {"role": "tool", "tool_call_id": f"c{i}", "content": f"out_{i}\n"},
+            ]
+        msgs = openai_to_messages(req)[0]
+        self.assertEqual(LG.tool_repeat(msgs), LG.ToolRepeat("bash", 5))
+        blocked = LG.tool_blocked(msgs)
+        self.assertIn(("bash", LG.ANY_ARGS), blocked)
+        # Negative test: distinct commands with empty preamble or large distinct outputs are NOT wildcard-blocked
+        legit = agent(*[(f"cat file_{i}.py", f"def fn_{i}():\n" + "x = 1\n" * 40) for i in range(6)])
+        self.assertEqual(LG.tool_blocked(openai_to_messages(legit)[0]), {})
+
 
 class Collapse(unittest.TestCase):
     """A conversation that repeats itself: the prompt leaves out what the model already wrote (GLM-5.3 had "Hmm -

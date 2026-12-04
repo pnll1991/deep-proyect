@@ -520,6 +520,52 @@ class DeepLoopTests(unittest.TestCase):
         self.assertFalse(os.path.exists(sve_par))
         self.assertTrue(any(k == "done" for k, _ in out_par))
 
+    def test_verifier_never_leaks_tool_call_and_blocked_loop_prefers_escaped_text(self):
+        tools = [{"name": "bash", "parameters": {}}]
+        # 1) All 3 candidates answer in text (disagree -> Verifier runs), Verifier hallucinates a bash call:
+        #    run_deep MUST reject v_cand and return the tool-free winner!
+        svc_v = FakeService([
+            {"content": "Detailed final answer version A with more details.", "tokens": 20},
+            {"content": "Detailed final answer version B with different angle.", "tokens": 20},
+            {"content": "Detailed final answer version C with third angle.", "tokens": 20},
+            {"content": "I have all the data I need. Let me give the final answer now.",
+             "tool_calls": [FakeToolCall("v1", "bash", {"command": 'echo "answer"'})], "tokens": 15},
+        ], engine_logprobs=0, engine_multi=0)
+        out_v = list(deep_loop.run_deep(
+            svc_v, [{"role": "user", "content": "Give the answer."}], tools, {}, [1, 2], True, 256,
+            {"model": "inkling-2-mini-deep"}, threading.Event()
+        ))
+        emitted_calls = [ev.call for k, ev in out_v if k == "event" and ev.kind == "tool_call"]
+        emitted_text = "".join(ev.text for k, ev in out_v if k == "event" and ev.kind == "content")
+        self.assertEqual(emitted_calls, [])
+        self.assertIn("Detailed final answer", emitted_text)
+
+        # 2) Active `_blocked` for `bash`: suppress live reasoning stream, do not early-exit tool-2/2 on `bash`,
+        #    and prefer the candidate that broke out with a tool-free final answer!
+        svc_b = FakeService([
+            {"reasoning": "loop chatter", "content": "I have all the data I need.",
+             "tool_calls": [FakeToolCall("b1", "bash", {"command": 'echo "v1"'})], "tokens": 20},
+            {"reasoning": "loop chatter 2", "content": "I have all the data I need.",
+             "tool_calls": [FakeToolCall("b2", "bash", {"command": 'echo "v1"'})], "tokens": 20},
+            {"reasoning": "escaping cleanly", "content": "Here is the complete final answer.", "tokens": 20},
+        ], engine_logprobs=0, engine_multi=0)
+        req_b = {
+            "model": "inkling-2-mini-deep",
+            "stream": True,
+            "_blocked": {("bash", "*"): ("rep", [1], True)},
+        }
+        out_b = list(deep_loop.run_deep(
+            svc_b, [{"role": "user", "content": "Give the answer."}], tools, {}, [1, 2], True, 256,
+            req_b, threading.Event()
+        ))
+        self.assertEqual(len(svc_b.calls), 3)  # did NOT early-exit on 2/2 blocked bash!
+        emitted_calls_b = [ev.call for k, ev in out_b if k == "event" and ev.kind == "tool_call"]
+        emitted_text_b = "".join(ev.text for k, ev in out_b if k == "event" and ev.kind == "content")
+        emitted_reason_b = "".join(ev.text for k, ev in out_b if k == "event" and ev.kind == "reasoning")
+        self.assertEqual(emitted_calls_b, [])
+        self.assertEqual(emitted_text_b, "Here is the complete final answer.")
+        self.assertNotIn("loop chatter", emitted_reason_b)
+
 
 if __name__ == "__main__":
     unittest.main()

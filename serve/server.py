@@ -81,7 +81,7 @@ def hy4_tool_pictures_noted(messages: list) -> list:
                                   if isinstance(i, dict) and i.get("type") in ("image", "video") else i for i in c]}
         out.append(m)
     return out
-from serve.frontend import (CALL_END, CALL_START, MINIMAX_NS, ChatTemplate, Event, OutputParser,  # noqa: E402
+from serve.frontend import (CALL_END, CALL_START, MINIMAX_NS, ChatTemplate, Event, InklingRewriter, OutputParser,  # noqa: E402
                             EFFORT_WORDS, QWEN_EFFORT, anthropic_to_messages, config_effort, deepseek_effort_kwargs,
                             deepseek_images,
                             effort_kwargs,
@@ -4256,6 +4256,7 @@ class Service:
         result loop_guard.block_result, a user message loop_guard.block_note and the next assistant turn's opening
         (`thinks`: that opening is an open thinking block, which run() starts with loop_guard.block_steer).  None for
         a template with no supported call boundary or one that does not render a turn as a prefix of the next."""
+        inkling = getattr(self.template, "inkling", False)
         call_end = CALL_END
         if getattr(self.template, "deepseek", False):
             from serve.ds41_encoding import dsml_token, tool_calls_block_name
@@ -4264,10 +4265,14 @@ class Service:
             call_end = f"</{dsml_token}{tool_calls_block_name}>"
         elif getattr(self.template, "hy4", False):   # (Hy4-flash: the end of its wrapper, after the last call's own)
             call_end = "</tool_calls%s>" % self.template.hy4_tag
+        elif inkling:                                # (Inkling 2: each call ends at <|end_message|>)
+            call_end = "<|end_message|>"
+        inkling_thinks = inkling and kwargs.get("enable_thinking") is not False and kwargs.get("reasoning_effort") != "none"
         out = {}
         for key, rep in blocked.items():
+            args_obj = {} if key[1] == loop_guard.ANY_ARGS else json.loads(key[1])
             call = {"id": "call_loop_guard", "type": "function",
-                    "function": {"name": key[0], "arguments": json.loads(key[1])}}
+                    "function": {"name": key[0], "arguments": args_obj}}
             head = [{"role": "user", "content": "."}, {"role": "assistant", "content": "", "tool_calls": [call]}]
             tail = [{"role": "tool", "tool_call_id": "call_loop_guard", "content": loop_guard.block_result(rep)},
                     {"role": "user", "content": loop_guard.block_note(rep)}]
@@ -4281,8 +4286,12 @@ class Service:
                 f += "</think>"                     # (as render_ids)
             if not f.startswith(p) or call_end not in p:
                 return None
-            out[key] = (rep, self.tok.encode(p[p.rindex(call_end) + len(call_end):] + f[len(p):], parse_special=True),
-                        self._opens_thinking(f))
+            suffix_text = p[p.rindex(call_end) + len(call_end):] + f[len(p):]
+            thinks = self._opens_thinking(f)
+            if inkling_thinks:
+                suffix_text += "<|message_model|><|content_thinking|>"
+                thinks = True
+            out[key] = (rep, self.tok.encode(suffix_text, parse_special=True), thinks)
         return out
 
     def _keep_suffix(self, tools, kwargs, note=loop_guard.KEEP_NOTE):
@@ -4308,7 +4317,12 @@ class Service:
         tail = f[f.rindex(mark) + len(mark):]
         if not tail:
             return None
-        return (self.tok.encode(tail, parse_special=True), self._opens_thinking(f))
+        thinks = self._opens_thinking(f)
+        if getattr(self.template, "inkling", False) and kwargs.get("enable_thinking") is not False \
+                and kwargs.get("reasoning_effort") != "none":
+            tail += "<|message_model|><|content_thinking|>"
+            thinks = True
+        return (self.tok.encode(tail, parse_special=True), thinks)
 
     def _opens_thinking(self, prompt: str) -> bool:
         """Whether a rendered prompt ends in an open thinking block (Hy4-flash's is its suffixed <think:..>)."""
@@ -4576,16 +4590,20 @@ class Service:
             sampling = {**defaults, **req_values}
         responses = (sampling or {}).get("_responses") is True
         single_tool = responses and (sampling or {}).get("parallel_tool_calls") is False
-        def new_parser(in_thinking=None):
+        def new_parser(in_thinking=None, inkling_mode=None):
             # (in_thinking: the segment's prompt already closed the thinking - see keep, below - so its first token
-            # is the answer's, not the reasoning's)
-            return OutputParser(thinking=thinking if in_thinking is None else thinking and in_thinking, tools=tools,
-                                stream_tools=True, dsml=getattr(self.template, "deepseek", False),
-                                token_only_end=getattr(self.template, "deepseek", False) and self.think_end_id is not None,
-                                minimax=getattr(self.template, "minimax", False),
-                                inkling=getattr(self.template, "inkling", False),
-                                strict_tools=responses, single_tool=single_tool,
-                                unions=getattr(self.template, "glm_dsa", False))
+            # is the answer's, not the reasoning's; inkling_mode: when a continuation prompt opens <|content_thinking|>
+            # or <|content_text|> directly on Inkling 2, put InklingRewriter straight in that segment's mode)
+            p = OutputParser(thinking=thinking if in_thinking is None else thinking and in_thinking, tools=tools,
+                             stream_tools=True, dsml=getattr(self.template, "deepseek", False),
+                             token_only_end=getattr(self.template, "deepseek", False) and self.think_end_id is not None,
+                             minimax=getattr(self.template, "minimax", False),
+                             inkling=getattr(self.template, "inkling", False),
+                             strict_tools=responses, single_tool=single_tool,
+                             unions=getattr(self.template, "glm_dsa", False))
+            if inkling_mode and isinstance(p.dsml, InklingRewriter):
+                p.dsml.mode = inkling_mode
+            return p
         parser = new_parser()
         # calls the loop guard blocks in this answer (prepare, _block_suffixes): {(name, args): (ToolRepeat, ids)}.
         # While there are any, the answer's calls are held back (`pending`) until it ends; one that ends it alone
@@ -4779,11 +4797,18 @@ class Service:
                 def blocked_call():
                     """The key of the blocked call that alone ends what this engine call wrote, else None."""
                     calls = [ev for ev in pending if ev.kind == "tool_call"]
-                    if sent_call or len(calls) != 1 or not calls[0].complete or \
-                            any(ev.kind == "content" and ev.text.strip() for ev in pending):
+                    if sent_call or len(calls) != 1 or not calls[0].complete:
+                        return None
+                    # Preamble text before a single blocked call is held in `pending` and discarded with it;
+                    # non-trivial content written *after* the call still prevents silent discard.
+                    first_tool = next((i for i, ev in enumerate(pending) if ev.kind.startswith("tool")), len(pending))
+                    if any(ev.kind == "content" and ev.text.strip() for ev in pending[first_tool + 1:]):
                         return None
                     key = (calls[0].call.name, loop_guard.args_key(calls[0].call.arguments))
-                    return key if key in blocked else None
+                    if key in blocked:
+                        return key
+                    wkey = (calls[0].call.name, loop_guard.ANY_ARGS)
+                    return wkey if wkey in blocked else None
 
                 guard_on = self._loop_guard_on(sampling)
                 gen = segments()
@@ -4840,7 +4865,8 @@ class Service:
                             ids_k, thinks = think_resume
                             steer = self.tok.encode(loop_guard.keep_steer(think_restarts)) if thinks else []
                             seg["next"] = list(seg["prompt"]) + seg["ids"] + ids_k + steer
-                            parser, detok, held, said[:] = new_parser(thinks), Detokenizer(self.tok), "", []
+                            ink_mode = "think" if (thinks and getattr(self.template, "inkling", False)) else None
+                            parser, detok, held, said[:] = new_parser(thinks, inkling_mode=ink_mode), Detokenizer(self.tok), "", []
                             in_think = thinks and bool(thinking) and self.think_end_id is not None
                             continue
                         # a marker the model wrote as its answer's text - quoted, in a code fence, a tool call's body - is
@@ -4850,42 +4876,74 @@ class Service:
                         if t in self.stop_ids and not quoted:
                             finish = "stop"
                             key = blocked_call() if blocked else None
+                            has_content = answered or any(ev.kind == "content" and ev.text.strip() for ev in pending)
                             if key is None and keep is not None and not called and kept < loop_guard.KEEP_MAX and \
-                                    (not answered or loop_guard.stops_short("".join(said), keep[2])):
+                                    (not has_content or loop_guard.stops_short("".join(said), keep[2])):
                                 # it would end the turn in a conversation that repeats itself: with nothing at all,
                                 # or with nothing new (talk about its loop, what it said before), it goes on - the
                                 # note answered, never thought about: an answer that already went out keeps its
                                 # reasoning closed (the continuation opens none: #640's thinking, retracted)
                                 kept += 1
                                 self._kept_going(kept, "".join(said))
+                                if pending:
+                                    pending.clear()       # buffered repeated/empty text under active block: discard
                                 tail = "".join(said)      # the join readable: the continuation starts a new
-                                join = "\n\n"[len(tail) - len(tail.rstrip("\n")):] if tail.strip() else ""
+                                join = "\n\n"[len(tail) - len(tail.rstrip("\n")):] if answered and tail.strip() else ""
                                 ids_k, thinks, _ = keep
+                                inkling = getattr(self.template, "inkling", False)
+                                if inkling and ids_k and seg["ids"] and seg["ids"][-1] == ids_k[0]:
+                                    ids_k = ids_k[1:]     # seg["ids"] already ended with <|end_message|>
+                                ink_mode = None
                                 if answered and thinks and self.think_end_id is not None:
-                                    ids_k, thinks = [*ids_k, self.think_end_id], False
+                                    if inkling:
+                                        ids_k, thinks, ink_mode = [*ids_k[:-1], self.think_end_id], False, "text"
+                                    else:
+                                        ids_k, thinks = [*ids_k, self.think_end_id], False
                                     sampling = {k: v for k, v in (sampling or {}).items()
                                                 if k not in ("_think_budget", "_think_soft", "_think_end", "_think_stops")}
+                                elif inkling and thinks:
+                                    ink_mode = "think"
                                 steer = self.tok.encode(loop_guard.keep_steer(kept)) if thinks else []
                                 seg["next"] = list(seg["prompt"]) + seg["ids"] + ids_k + steer
                                 sampling = loop_guard.block_sampling(sampling, kept)
-                                parser, detok, held, said[:] = new_parser(thinks), Detokenizer(self.tok), "", []
+                                parser, detok, held, said[:] = new_parser(thinks, inkling_mode=ink_mode), Detokenizer(self.tok), "", []
                                 in_think = thinks and bool(thinking) and self.think_end_id is not None
                                 continue
                             if key is None:
                                 break
                             rep, suffix, thinks = blocked[key]
-                            pending.clear()             # the call never goes out
+                            pending.clear()             # the call (and any stale preamble before it) never goes out
                             called = False
                             tries[key] = tries.get(key, 0) + 1
+                            total_tries = sum(tries.values())
                             self._tool_blocked(rep, tries[key])
+                            if total_tries >= loop_guard.BLOCK_MAX_TRIES:
+                                # Hard circuit-breaker: stop cleanly instead of spinning to max_tokens; never leak call.
+                                if not answered:
+                                    yield "event", Event("content", LOOP_STOP_NOTE)
+                                break
                             # the server answers it: the call's result and a note in the prompt, and the model's next
-                            # thinking starts a step away from it (never the end: it goes on until it does something
-                            # else; from the 2nd time a little hotter)
-                            steer = self.tok.encode(loop_guard.block_steer(rep, key[1], tries[key])) if thinks else []
-                            seg["next"] = list(seg["prompt"]) + seg["ids"] + suffix + steer
+                            # thinking starts a step away from it (from the 2nd time a little hotter; on Inkling 2 after
+                            # 3 steered retries, jump directly into <|content_text|> to force a direct text answer)
+                            inkling = getattr(self.template, "inkling", False)
+                            ink_mode = None
+                            if inkling and total_tries >= 4 and thinks and self.think_end_id is not None:
+                                suffix_use = [*suffix[:-1], self.think_end_id]
+                                steer = []
+                                thinks_next = False
+                                ink_mode = "text"
+                                sampling = {k: v for k, v in (sampling or {}).items()
+                                            if k not in ("_think_budget", "_think_soft", "_think_end", "_think_stops")}
+                            else:
+                                suffix_use = suffix
+                                steer = self.tok.encode(loop_guard.block_steer(rep, key[1], tries[key])) if thinks else []
+                                thinks_next = thinks
+                                ink_mode = "think" if (inkling and thinks_next) else None
+                            seg["next"] = list(seg["prompt"]) + seg["ids"] + suffix_use + steer
                             sampling = loop_guard.block_sampling(sampling, tries[key])
-                            parser, detok, held, said[:] = new_parser(), Detokenizer(self.tok), "", []
-                            in_think = bool(thinking) and self.think_end_id is not None
+                            parser = new_parser(thinks_next if inkling else None, inkling_mode=ink_mode)
+                            detok, held, said[:] = Detokenizer(self.tok), "", []
+                            in_think = bool(thinking and thinks_next) and self.think_end_id is not None
                             continue
                         seg["ids"].append(t)
                         if parser.state == "reasoning":
@@ -4941,8 +4999,8 @@ class Service:
                                 said.append(ev.text)
                             elif ev.kind == "tool_call":
                                 called = True
-                            if blocked and (pending or ev.kind.startswith("tool")):
-                                pending.append(ev)      # (a call: held back until the answer ends)
+                            if blocked and (pending or ev.kind != "reasoning"):
+                                pending.append(ev)      # (content & calls held back until end so a blocked call's preamble never leaks)
                             else:
                                 answered = answered or ev.kind != "reasoning"
                                 yield "event", ev

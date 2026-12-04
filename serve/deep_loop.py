@@ -893,7 +893,7 @@ def build_verifier_messages(
         "1. First-Principles Check: Independently verify critical calculations, edge cases, definitions, and code logic before trusting candidate frequency (two candidates can share the exact same mistake).\n"
         "2. Inverse / Backward Check: Substitute each distinct candidate conclusion back into the original constraints to test which one satisfies every condition without contradiction.\n"
         "3. Clean Final Output: Output ONLY the single strictly correct final answer, preserving the exact language, tone, and output format requested above (e.g., exact JSON, code, or multiple-choice ending like "
-        '"the answer is (X)"). Do NOT refer to the candidates or mention that you are verifying.\n\n'
+        '"the answer is (X)"). Do NOT invoke any tools, and do NOT refer to the candidates or mention that you are verifying.\n\n'
         + "\n\n".join(cand_blocks)
     )
     prefix = [dict(m) for m in messages]
@@ -1241,13 +1241,19 @@ def _run_deep_inner(
         py_enabled = bool(getattr(svc, "deep_python_tool", False) and should_use_python_tool(messages))
     use_python = bool(py_enabled and not tools and opts["max_python_rounds"] > 0)
 
+    raw_blocked = sampling.get("_blocked") if isinstance((sampling or {}).get("_blocked"), dict) else {}
+    blocked_tool_names = {k[0] for k in raw_blocked if k != "_keep" and isinstance(k, tuple) and k}
+    has_blocked_tools = bool(blocked_tool_names)
+
     use_parallel = bool(
         opts["parallel"]
         and engine_multi >= 2
         and n >= 2
         and len(ids) <= DEFAULT_PARALLEL_MAX_PROMPT
     )
-    live_stream_on = bool((sampling or {}).get("stream") and client_lp_k is None and thinking)
+    # When loop_guard is actively blocking a repeated tool call, hold Pass 0 reasoning until selection
+    # so rejected pre-block loop chatter is never leaked to streaming clients.
+    live_stream_on = bool((sampling or {}).get("stream") and client_lp_k is None and thinking and not has_blocked_tools)
 
     base_sampling = dict(sampling or {})
     if initial_emb:
@@ -1413,7 +1419,12 @@ def _run_deep_inner(
                     if len(done_ok) >= 2 and not shared["solo_exit"] and not shared["early_tool"] and not shared["early_conf"]:
                         if tools:
                             sigs = [_tool_signature(c.tool_calls) for c in done_ok]
-                            if any(s is not None and sigs.count(s) >= 2 for s in sigs):
+                            if any(
+                                s is not None
+                                and not any(name in blocked_tool_names for name, _ in s)
+                                and sigs.count(s) >= 2
+                                for s in sigs
+                            ):
                                 shared["early_tool"] = True
                                 for j in range(n):
                                     if results[j] is None:
@@ -1604,11 +1615,15 @@ def _run_deep_inner(
                 break
                 break
 
-            # Tool-call fast path: if 2/2 passes produce identical tool calls, no need for pass 3.
+            # Tool-call fast path: if 2/2 passes produce identical non-blocked tool calls, no need for pass 3.
             if tools and i == 1 and len(cands) == 2 and not cands[0].aborted and not cands[1].aborted:
                 sig0 = _tool_signature(cands[0].tool_calls)
                 sig1 = _tool_signature(cands[1].tool_calls)
-                if sig0 is not None and sig0 == sig1:
+                if (
+                    sig0 is not None
+                    and sig0 == sig1
+                    and not any(name in blocked_tool_names for name, _ in sig0)
+                ):
                     early_tool_agree = True
                     break
 
@@ -1647,11 +1662,22 @@ def _run_deep_inner(
         }
         return
 
+    pool_for_vote = cands
+    if has_blocked_tools:
+        # If loop_guard was actively blocking a looping tool and at least one surviving pass broke out cleanly
+        # (either with a direct final text answer or with a non-blocked tool), never let a stuck tool-name pass win.
+        escaped = [
+            c for c in cands
+            if _is_usable(c) and not any(getattr(tc, "name", None) in blocked_tool_names for tc in c.tool_calls)
+        ]
+        if escaped:
+            pool_for_vote = escaped
+
     winner, unanimous, win_key, win_posterior, win_count = select_majority_candidate(
-        cands, cisc_beta=opts["cisc_beta"], return_posterior=True
+        pool_for_vote, cisc_beta=opts["cisc_beta"], return_posterior=True
     )
-    any_tools = any(c.tool_calls for c in cands if not c.aborted)
-    surviving_usable = [c for c in cands if _is_usable(c)]
+    any_tools = any(c.tool_calls for c in pool_for_vote if not c.aborted)
+    surviving_usable = [c for c in pool_for_vote if _is_usable(c)]
     high_posterior_agree = bool(
         deepconf_on
         and win_key is not None
@@ -1748,7 +1774,8 @@ def _run_deep_inner(
 
         if v_cand is not None:
             total_tokens += v_cand.completion_tokens
-            if v_cand.content and v_cand.content.strip():
+            # Verifier only runs when `not any_tools`: never let a hallucinated tool call escape from verification.
+            if v_cand.content and v_cand.content.strip() and not v_cand.tool_calls:
                 final_cand = v_cand
                 verifier_won = True
 

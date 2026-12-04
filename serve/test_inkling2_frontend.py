@@ -284,6 +284,86 @@ class Serving(unittest.TestCase):
         with self.assertRaises(ValueError):
             svc.check_request({"messages": ASK, "logit_bias": {"65": 5}})
 
+    def test_loop_guard_blocks_repeated_tool_and_discards_preamble(self):
+        from serve import loop_guard as LG
+        preamble = "I have all the data I need. Let me give the final answer now."
+        bash_tools = [{"type": "function", "function": {
+            "name": "bash", "description": "Run shell command.",
+            "parameters": {"type": "object", "properties": {"command": {"type": "string"}}, "required": ["command"]}}}]
+        msgs = [{"role": "user", "content": "Find the free mod."}]
+        for i, cmd in enumerate(('echo "answer"', 'echo "done"', 'echo "final"', 'echo "ok"', 'echo "answer"')):
+            msgs.append({"role": "assistant", "content": preamble, "tool_calls": [
+                {"id": f"c{i}", "type": "function", "function": {"name": "bash", "arguments": json.dumps({"command": cmd})}}
+            ]})
+            msgs.append({"role": "tool", "tool_call_id": f"c{i}", "content": "answer\n"})
+        # Attempt 1 repeats preamble + another bash variant; Attempt 2 starts inside steered thinking and answers!
+        script1 = (MODEL + THINK + "Looping." + END + MODEL + TEXT + preamble + END +
+                   call("bash", {"command": 'echo "variant6"'}))
+        script2 = "I should answer directly." + END + MODEL + TEXT + "Here is the real final answer." + END
+        svc, eng, tok = service(script1, script2)
+        got = answer(svc, {"messages": msgs, "tools": bash_tools})
+        self.assertEqual(got["calls"], [])
+        self.assertEqual(got["content"], "Here is the real final answer.")
+        self.assertNotIn(preamble, got["content"])
+        self.assertIn("I should answer directly.", got["reasoning"])
+        self.assertEqual(svc.loop_guard_counts["tool_blocked"], 1)
+        self.assertEqual(len(eng.prompts), 2)
+        resumed = tok.decode(eng.prompts[1][len(eng.prompts[0]):])
+        self.assertIn(END + EOS + TOOL + "bash" + TEXT, resumed)
+        self.assertNotIn(END + END, resumed)
+        self.assertIn(MODEL + THINK + "The server blocked `bash`", resumed)
+
+    def test_loop_guard_inkling_fourth_block_forces_text_and_caps_tries(self):
+        from serve import loop_guard as LG
+        bash_tools = [{"type": "function", "function": {"name": "bash", "parameters": {}}}]
+        msgs = [{"role": "user", "content": "Check status."}]
+        for i in range(5):
+            msgs.append({"role": "assistant", "content": "", "tool_calls": [
+                {"id": f"c{i}", "type": "function", "function": {"name": "bash", "arguments": '{"command":"ls"}'}}
+            ]})
+            msgs.append({"role": "tool", "tool_call_id": f"c{i}", "content": "ok"})
+        # 4 blocked attempts: tries 1..3 steer thinking; try 4 jumps directly into <|content_text|>!
+        stuck = call("bash", {"command": "ls"})
+        direct = "Direct answer without calling bash." + END
+        svc, eng, tok = service(MODEL + THINK + "try1" + END + stuck,
+                                "try2" + END + stuck,
+                                "try3" + END + stuck,
+                                "try4" + END + stuck,
+                                direct)
+        got = answer(svc, {"messages": msgs, "tools": bash_tools})
+        self.assertEqual(got["calls"], [])
+        self.assertEqual(got["content"], "Direct answer without calling bash.")
+        self.assertEqual(svc.loop_guard_counts["tool_blocked"], 4)
+        self.assertTrue(tok.decode(eng.prompts[4]).endswith(MODEL + TEXT))
+
+        # Hard cap: never spins past BLOCK_MAX_TRIES and never leaks the blocked call
+        svc2, eng2, _ = service(stuck)
+        got2 = answer(svc2, {"messages": msgs, "tools": bash_tools})
+        self.assertEqual(got2["calls"], [])
+        self.assertEqual(got2["content"], server.LOOP_STOP_NOTE)
+        self.assertEqual(len(eng2.prompts), LG.BLOCK_MAX_TRIES)
+
+    def test_loop_guard_keep_suffix_no_double_end_message(self):
+        bash_tools = [{"type": "function", "function": {"name": "bash", "parameters": {}}}]
+        msgs = [{"role": "user", "content": "Check status."}]
+        for i in range(4):
+            msgs.append({"role": "assistant", "content": "", "tool_calls": [
+                {"id": f"c{i}", "type": "function", "function": {"name": "bash", "arguments": '{"command":"ls"}'}}
+            ]})
+            msgs.append({"role": "tool", "tool_call_id": f"c{i}", "content": "ok"})
+        talk = "OK, the loop guard is right. I will stop repeating."
+        script1 = MODEL + THINK + "oops" + END + MODEL + TEXT + talk + END
+        script2 = "Here is the real answer." + END
+        svc, eng, tok = service(script1, script2)
+        got = answer(svc, {"messages": msgs, "tools": bash_tools})
+        self.assertEqual(svc.loop_guard_counts["kept_going"], 1)
+        self.assertEqual(len(eng.prompts), 2)
+        resumed = tok.decode(eng.prompts[1][len(eng.prompts[0]):])
+        self.assertNotIn(END + END, resumed)
+        self.assertIn(talk + END + EOS + USER + TEXT, resumed)
+        self.assertTrue(resumed.endswith(MODEL + TEXT))
+        self.assertEqual(got["content"], talk + "\n\nHere is the real answer.")
+
 
 class Defaults(unittest.TestCase):
     CFG = {"exe": "/opt/maya/build/maya-ik2", "args": ["--model", "/models/Inkling-2-Small-UD-Q3_K_XL-00001-of-00005.gguf",
