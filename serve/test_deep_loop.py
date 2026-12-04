@@ -566,6 +566,86 @@ class DeepLoopTests(unittest.TestCase):
         self.assertEqual(emitted_text_b, "Here is the complete final answer.")
         self.assertNotIn("loop chatter", emitted_reason_b)
 
+    def test_open_ended_spanish_prose_skips_verifier_and_picks_highest_confidence(self):
+        # Exact reproduction of TrueFootMods ordinal:6: 3 long (>240 chars) open-ended Spanish answers
+        # with incidental numbers (FC 26, FC 27, 100%) and DeepConf scores [4.01, 3.84, 2.92].
+        # Must NOT run a 4th Verifier pass — selects highest-confidence Spanish candidate directly!
+        es_a = (
+            "El sitio oficial de TrueFoot no indica dónde conseguir el juego gratis porque EA Sports FC 26 y FC 27 "
+            "son juegos pagos de Electronic Arts. La opción más realista para jugarlo sin comprarlo completo es "
+            "Xbox Game Pass (que incluye EA Play y suele ofrecer prueba gratuita para cuentas nuevas), o esperar "
+            "alguna promoción temporal en Epic Games Store o Steam."
+        )
+        es_b = (
+            "Las mods en Nexus Mods son gratuitas, pero el juego base EA Sports FC 27 es de pago. Podés probarlo "
+            "con el trial de Xbox Game Pass para PC o EA Play, donde a veces habilitan pruebas de 10 horas antes "
+            "de decidir si comprarlo en oferta."
+        )
+        es_c = (
+            "Lo que te confirmo al 100% es que instalar TrueFoot no cuesta nada en Nexus Mods, pero el juego de "
+            "PC sí es pago. Fijate en Xbox Game Pass o en rebajas de temporada de Steam y Epic Games Store."
+        )
+        svc = FakeService([
+            {"reasoning": "r1", "reasoning_lp": _mk_lp_entries(16, -4.01), "content": es_a, "tokens": 80},
+            {"reasoning": "r2", "reasoning_lp": _mk_lp_entries(16, -3.84), "content": es_b, "tokens": 75},
+            {"reasoning": "r3", "reasoning_lp": _mk_lp_entries(16, -2.92), "content": es_c, "tokens": 70},
+            {"content": "SHOULD_NEVER_RUN", "tokens": 50},
+        ], engine_logprobs=20, engine_multi=0)
+        msgs = [{"role": "user", "content": "Si ya se pero donde consigo el fifa gratis porque no lo tengo comprado o pirateado"}]
+        req = {"model": "inkling-2-mini-deep", "deep_loop": {"window": 8, "early_exit_conf": 4.5, "abort_ratio": 0.0}}
+        out = list(deep_loop.run_deep(svc, msgs, None, {}, [1, 2], True, 1024, req, threading.Event()))
+        self.assertEqual(len(svc.calls), 3)
+        text = "".join(ev.text for k, ev in out if k == "event" and ev.kind == "content")
+        self.assertEqual(text, es_a)
+
+    def test_verifier_rejects_candidate_rubric_leak_and_english_drift_on_spanish_turn(self):
+        msgs = [{"role": "user", "content": "¿Cuál opción responde mejor dónde conseguir el juego gratis?"}]
+        # Structured short/MC disagreement so Verifier runs:
+        cands_for_prompt = [
+            deep_loop.Candidate(index=0, content="Xbox Game Pass ofrece prueba gratis; la respuesta es (A)"),
+            deep_loop.Candidate(index=1, content="No existe ninguna prueba; la respuesta es (B)"),
+        ]
+        vmsgs = deep_loop.build_verifier_messages(msgs, cands_for_prompt, max_snippet=800)
+        self.assertIn("IMPORTANTE: El usuario escribió en ESPAÑOL", vmsgs[-1]["content"])
+
+        # 1) Verifier spills '**First-Principles Check:** / **Candidate 1:** / **Candidate 2:**' into content -> REJECTED!
+        leaked_rubric = (
+            "I have all the facts verified from the site. Let me adjudicate the three candidates.\n\n"
+            "**First-Principles Check:**\n"
+            "**Candidate 1:** Says Xbox Game Pass is realistic — This is a reasonable claim.\n"
+            "**Candidate 2:** Says Epic Games Store — This is a reasonable claim.\n"
+            "**Candidate 3:** Says Steam — This is a reasonable claim.\n"
+        )
+        svc_leak = FakeService([
+            {"content": "Xbox Game Pass incluye EA Play con prueba gratis; la respuesta es (A)", "tokens": 20},
+            {"content": "No existe prueba alguna; la respuesta es (B)", "tokens": 20},
+            {"content": "Xbox Game Pass incluye EA Play con prueba gratis; la respuesta es (A)", "tokens": 20},
+            {"reasoning": "Verifier internal rubric", "content": leaked_rubric, "tokens": 120},
+        ], engine_logprobs=0, engine_multi=0)
+        out_leak = list(deep_loop.run_deep(svc_leak, msgs, None, {}, [1, 2], True, 1024,
+                                           {"model": "inkling-2-mini-deep"}, threading.Event()))
+        text_leak = "".join(ev.text for k, ev in out_leak if k == "event" and ev.kind == "content")
+        self.assertNotIn("Candidate 1", text_leak)
+        self.assertNotIn("First-Principles Check", text_leak)
+        self.assertIn("Xbox Game Pass incluye EA Play", text_leak)
+
+        # 2) Verifier replies in pure English on a Spanish turn (without rubric headers) -> REJECTED!
+        english_drift = (
+            "Based on the official store policies, EA Sports FC is a paid game from Electronic Arts, "
+            "and there is no permanent free edition, though new subscribers can use a trial."
+        )
+        svc_en = FakeService([
+            {"content": "EA Sports FC es un juego de pago, aunque podés usar la prueba de Game Pass; la respuesta es (A)", "tokens": 25},
+            {"content": "Es totalmente gratis para siempre en Steam; la respuesta es (B)", "tokens": 20},
+            {"content": "EA Sports FC es un juego de pago, aunque podés usar la prueba de Game Pass; la respuesta es (A)", "tokens": 25},
+            {"reasoning": "Check in English", "content": english_drift, "tokens": 40},
+        ], engine_logprobs=0, engine_multi=0)
+        out_en = list(deep_loop.run_deep(svc_en, msgs, None, {}, [1, 2], True, 1024,
+                                         {"model": "inkling-2-mini-deep"}, threading.Event()))
+        text_en = "".join(ev.text for k, ev in out_en if k == "event" and ev.kind == "content")
+        self.assertIn("juego de pago", text_en)
+        self.assertNotIn("Based on the official store policies", text_en)
+
 
 if __name__ == "__main__":
     unittest.main()

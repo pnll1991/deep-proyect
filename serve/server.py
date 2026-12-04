@@ -4411,8 +4411,14 @@ class Service:
         deer_concluded = False
         deer_rechecks = 0
         deer_last_recheck_pos = -999
-        _deer_concl_markers = ("the answer is", "\\boxed{", "final answer:", "la respuesta es", "por lo tanto, la respuesta")
-        _deer_recheck_markers = ("wait, let me", "let me double-check", "let me double check", "let me re-check", "espera, déjame", "espera, dejame")
+        _deer_concl_markers = (
+            "the answer is", "\\boxed{", "final answer:", "la respuesta es", "por lo tanto, la respuesta",
+            "let me give the user the answer", "let me give the final answer", "let me just give the user the answer",
+        )
+        _deer_recheck_markers = (
+            "wait, let me", "let me double-check", "let me double check", "let me re-check",
+            "let me reconsider", "espera, déjame", "espera, dejame",
+        )
         while True:
             last0 = getattr(self.engine, "last", None)
             smp_call, n_call = guard.sampling(smp, len(produced), left) if guard is not None else (smp, left)

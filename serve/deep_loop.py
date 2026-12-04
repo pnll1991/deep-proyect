@@ -110,6 +110,33 @@ _PY_UNSAFE_IMPORT_RE = re.compile(
 )
 _POLARITY_YES_RE = re.compile(r"^\s*(?:yes|s[ií]|true|correct|verdadero)\b", re.IGNORECASE)
 _POLARITY_NO_RE = re.compile(r"^\s*(?:no|false|incorrect|falso)\b", re.IGNORECASE)
+_ES_WORD_RE = re.compile(
+    r"\b(?:el|la|los|las|un|una|que|qué|por|para|con|como|cómo|donde|dónde|pero|más|sin|sobre|todo|esta|este"
+    r"|estos|estas|eso|esto|porque|cuando|también|puede|puedes|gratis|juego|respuesta|instalar|tengo|tiene)\b",
+    re.IGNORECASE,
+)
+_EN_WORD_RE = re.compile(
+    r"\b(?:the|and|that|this|with|from|your|have|has|had|been|will|would|should|could|can|is|are|was|were|not"
+    r"|for|but|though|although|based|only|also|into|than|most|some|any|other|about|there|their|which|when|where"
+    r"|because|however|therefore|actually|reasonable|claim|candidate|says|accurate|check)\b",
+    re.IGNORECASE,
+)
+_VERIFIER_RUBRIC_LEAK_RE = re.compile(
+    r"(?:"
+    r"\bfirst-principles\s+check\b"
+    r"|\binverse\s*/?\s*backward\s+check\b"
+    r"|\blet\s+me\s+adjudicate\b"
+    r"|\badjudicat(?:e|ing)\s+the\s+(?:three|two|\d+)\s+candidates\b"
+    r"|\bcheck\s+(?:each\s+candidate|for\s+contradictions)\b"
+    r"|\bcandidate\s+[1-5]\s+is\s+the\s+most\s+(?:accurate|complete)\b"
+    r"|(?:^|\n)\s*(?:#{1,4}|\*\*)\s*Candidate\s+[1-5]\b"
+    r")",
+    re.IGNORECASE,
+)
+_VERIFIER_LEAD_PREFIX_RE = re.compile(
+    r"^\s*(?:Candidate\s+[1-5]\s+is\s+(?:right|correct|accurate|best)[.!:]\s+)",
+    re.IGNORECASE,
+)
 
 
 def is_compaction_request(messages: list[dict] | None) -> bool:
@@ -572,7 +599,7 @@ def extract_consensus_key(cand: Candidate) -> tuple[str, Any] | None:
     akey = _try_python_ast_key(text)
     if akey is not None:
         return ("py_ast", akey)
-    if len(text) <= 240:
+    if len(text) <= 120 and "\n" not in text:
         norm = re.sub(r"\s+", " ", text).strip(" .").lower()
         return ("short", norm)
     return None
@@ -700,7 +727,7 @@ def _augment_open_ended_keys(
         for i, c in enumerate(surviving):
             if out[i] is None and c.index in codet_map:
                 out[i] = codet_map[c.index]
-    still_none = [i for i, k in enumerate(out) if k is None and len((surviving[i].content or "").strip()) > 240]
+    still_none = [i for i, k in enumerate(out) if k is None and len((surviving[i].content or "").strip()) > 120]
     if len(still_none) >= 2:
         sigs = {i: _prose_signature(surviving[i].content) for i in still_none}
         clusters: list[list[int]] = []
@@ -814,7 +841,9 @@ def select_majority_candidate(
             top_key, top_w = ranked[0]
             posterior = top_w / total_w
             is_tie = len(ranked) > 1 and abs(top_w - ranked[1][1]) <= 1e-6
-            if not is_tie:
+            # If some candidates are open-ended (`key is None`) and `top_key` is a singleton (`counts == 1`),
+            # do not exclude higher-confidence open-ended candidates from competing in `pick_best_candidate`.
+            if not is_tie and (len(valid_pairs) == len(surviving) or counts[top_key] >= 2):
                 best = pick_best_candidate(surviving, top_key, resolved_keys=key_by_id)
                 return (best, False, top_key, posterior, counts[top_key]) if return_posterior else (best, False, top_key)
         else:
@@ -855,6 +884,95 @@ def _content_to_text(content: Any) -> str:
     return str(content or "")
 
 
+def _lang_scores(text: str) -> tuple[int, int]:
+    """Return `(es_score, en_score)` stopword/diacritic counts for fast language-drift detection."""
+    if not text:
+        return 0, 0
+    sample = text[:4000]
+    es = len(_ES_WORD_RE.findall(sample)) + 2 * len(re.findall(r"[áéíóúñ¿¡ÁÉÍÓÚÑ]", sample))
+    en = len(_EN_WORD_RE.findall(sample))
+    return es, en
+
+
+def _is_spanish_context(messages: list[dict] | None, cands: list[Candidate]) -> bool:
+    user_txt = ""
+    for m in reversed(messages or []):
+        if m.get("role") == "user":
+            user_txt = _content_to_text(m.get("content"))
+            break
+    u_es, u_en = _lang_scores(user_txt)
+    c_es = sum(1 for c in cands if c.content and _lang_scores(c.content)[0] > _lang_scores(c.content)[1])
+    if u_es >= 2 and u_es > u_en:
+        return True
+    return u_es >= 1 and c_es >= max(1, len(cands) // 2 + 1)
+
+
+def _needs_objective_verification(
+    messages: list[dict] | None,
+    surviving: list[Candidate],
+    deepconf_on: bool,
+) -> bool:
+    """True when candidates disagree on an objectively verifiable claim (MC, boxed, JSON, AST/code, short fact,
+    polarity, or math/code query). Pure open-ended conversational prose (>240 chars, no code/math/polarity conflict)
+    is better served directly by CISC confidence selection without risking English meta-rubric spillover."""
+    if len(surviving) < 2:
+        return False
+    if should_use_python_tool(messages):
+        return True
+    structured = [extract_consensus_key(c) for c in surviving]
+    if any(k is not None and k[0] in ("mc", "boxed", "json", "py_ast", "py_codet") for k in structured):
+        return True
+    # Only treat "short" keys as objective factual disagreement when candidates are genuinely concise (<= 160 chars),
+    # not multi-sentence conversational paragraphs hovering around 200-350 chars.
+    if all(k is not None and k[0] == "short" for k in structured) and all(len((c.content or "").strip()) <= 160 for c in surviving):
+        return True
+    if any("```" in (c.content or "") for c in surviving):
+        return True
+    polarities = {_prose_signature(c.content or "")[3] for c in surviving if (c.content or "").strip()}
+    polarities.discard("")
+    if len(polarities) >= 2:
+        return True
+    # When DeepConf confidence is unavailable (e.g., mock/non-logprob engines), keep Verifier active.
+    if not deepconf_on:
+        return True
+    return False
+
+
+def _has_repetitive_answer_loop(text: str) -> bool:
+    if _is_repetitive_spiral(text):
+        return True
+    paras = [re.sub(r"\s+", " ", p).strip() for p in text.split("\n\n")]
+    long_paras = [p for p in paras if len(p) >= 80]
+    if long_paras:
+        most_common_n = Counter(long_paras).most_common(1)[0][1]
+        if most_common_n >= 3:
+            return True
+    return False
+
+
+def _sanitize_and_validate_verifier(
+    v_cand: Candidate,
+    messages: list[dict] | None,
+    cands: list[Candidate],
+) -> str | None:
+    """Return clean user-facing `v_cand.content`, or `None` if Verifier leaked rubric scaffolding, looped, or drifted language."""
+    if v_cand.tool_calls:
+        return None
+    raw = (v_cand.content or "").strip()
+    if not raw:
+        return None
+    if _VERIFIER_RUBRIC_LEAK_RE.search(raw):
+        return None
+    cleaned = _VERIFIER_LEAD_PREFIX_RE.sub("", raw).strip() or raw
+    if _has_repetitive_answer_loop(cleaned):
+        return None
+    if len(cleaned) >= 60 and _is_spanish_context(messages, cands):
+        v_es, v_en = _lang_scores(cleaned)
+        if v_en >= 4 and v_en > max(2, int(v_es * 1.5)):
+            return None
+    return cleaned
+
+
 def build_verifier_messages(
     messages: list[dict],
     cands: list[Candidate],
@@ -887,13 +1005,22 @@ def build_verifier_messages(
         parts.append(f"Answer:\n{_clip_snippet(c.content, max_snippet)}")
         cand_blocks.append(f"### Candidate {idx}{tag}\n" + "\n\n".join(parts))
 
+    spanish_lock = (
+        "\nIMPORTANTE: El usuario escribió en ESPAÑOL. Tu respuesta final DEBE estar escrita 100% en español natural "
+        "(JAMÁS en inglés) y PROHIBIDO mencionar 'Candidate 1/2/3', 'First-Principles Check' o que estás verificando.\n"
+        if _is_spanish_context(messages, pool)
+        else ""
+    )
     verifier_turn = (
         f"Verification task: Below are {len(pool)} independent candidate answers to the request above.\n"
-        "Follow this strict 3-step adjudication protocol in your thinking:\n"
-        "1. First-Principles Check: Independently verify critical calculations, edge cases, definitions, and code logic before trusting candidate frequency (two candidates can share the exact same mistake).\n"
-        "2. Inverse / Backward Check: Substitute each distinct candidate conclusion back into the original constraints to test which one satisfies every condition without contradiction.\n"
-        "3. Clean Final Output: Output ONLY the single strictly correct final answer, preserving the exact language, tone, and output format requested above (e.g., exact JSON, code, or multiple-choice ending like "
-        '"the answer is (X)"). Do NOT invoke any tools, and do NOT refer to the candidates or mention that you are verifying.\n\n'
+        "In your <think> block ONLY (keep thinking concise, under 500 words — do NOT re-summarize earlier context):\n"
+        "1. First-Principles Check: Verify calculations, edge cases, definitions, and code logic before trusting frequency.\n"
+        "2. Inverse Check: Test each distinct conclusion against the original constraints.\n"
+        "3. Clean Final Output: Close your thinking and output ONLY the single strictly correct final answer in the EXACT "
+        "language used by the user (preserving any required format like JSON, code, or 'the answer is (X)'). "
+        "Do NOT invoke any tools, and NEVER output 'Candidate 1/2/3', 'First-Principles Check', or verification notes in the answer.\n"
+        + spanish_lock
+        + "\n"
         + "\n\n".join(cand_blocks)
     )
     prefix = [dict(m) for m in messages]
@@ -1161,18 +1288,20 @@ def _emit_candidate(
     client_lp_k: int | None = None,
     *,
     streamed_pass0_reasoning: bool = False,
+    is_verifier: bool = False,
 ) -> Iterator[tuple[str, Any]]:
     """Replay a collected Candidate as standard Service.run events (clean tool calls, no duplicate reasoning)."""
     if cand.reasoning:
         if not streamed_pass0_reasoning:
-            rlp = (
-                _trim_logprobs(cand.reasoning_logprobs, client_lp_k)
-                if (client_lp_k is not None and cand.reasoning_logprobs)
-                else None
-            )
-            yield "event", Event("reasoning", cand.reasoning, logprobs=rlp)
-        elif cand.index != 0:
-            # Pass 0 reasoning already streamed live; append concise separator + winning/verifier check.
+            if not is_verifier:
+                rlp = (
+                    _trim_logprobs(cand.reasoning_logprobs, client_lp_k)
+                    if (client_lp_k is not None and cand.reasoning_logprobs)
+                    else None
+                )
+                yield "event", Event("reasoning", cand.reasoning, logprobs=rlp)
+        elif cand.index != 0 and not is_verifier:
+            # Pass 0 reasoning already streamed live; append winning candidate's reasoning (never internal verifier rubric).
             yield "event", Event("reasoning", "\n\n---\n" + cand.reasoning)
     if cand.content:
         clp = (
@@ -1696,6 +1825,7 @@ def _run_deep_inner(
         and not high_posterior_agree
         and not any_tools
         and len(surviving_usable) >= 2
+        and (bool(raw_dl.get("force_verifier")) or _needs_objective_verification(messages, surviving_usable, deepconf_on))
         and not cancel.is_set()
     )
 
@@ -1774,8 +1904,11 @@ def _run_deep_inner(
 
         if v_cand is not None:
             total_tokens += v_cand.completion_tokens
-            # Verifier only runs when `not any_tools`: never let a hallucinated tool call escape from verification.
-            if v_cand.content and v_cand.content.strip() and not v_cand.tool_calls:
+            # Validate Verifier output: reject tool calls, leaked 'Candidate 1/2/3' / 'First-Principles Check'
+            # rubric spillover, repetitive answer loops, and English language drift on Spanish turns.
+            cleaned_v = _sanitize_and_validate_verifier(v_cand, messages, pool_for_vote)
+            if cleaned_v is not None:
+                v_cand.content = cleaned_v
                 final_cand = v_cand
                 verifier_won = True
 
@@ -1819,6 +1952,7 @@ def _run_deep_inner(
         final_cand,
         client_lp_k=client_lp_k,
         streamed_pass0_reasoning=streamed_pass0_reasoning,
+        is_verifier=verifier_won,
     )
     done_payload = {
         "finish": final_cand.finish,
