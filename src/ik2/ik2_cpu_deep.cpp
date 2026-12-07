@@ -57,10 +57,10 @@ static void q8_rows(const Q8Block* p, const float* x, int K, float* out) {
     __m256 lane[32];
     for (auto& a : lane)
         a = _mm256_setzero_ps();
-    for (int sb = 0; sb < K / 32; sb += 2) {
+    const int n_sb = K / 32;
+    for (int sb = 0; sb < n_sb; sb += 2) {
         const float* v = x + sb * 32;
         const Q8Block& a = p[sb];
-        const Q8Block& b = p[sb + 1];
         auto g = _mm256_mul_ps(w8(a.w[1]), _mm256_set1_ps(v[1]));
         g = _mm256_fmadd_ps(w8(a.w[0]), _mm256_set1_ps(v[0]), g);
         for (int t = 2; t < 30; t += 4)
@@ -70,11 +70,14 @@ static void q8_rows(const Q8Block* p, const float* x, int K, float* out) {
         g = _mm256_add_ps(g, z);
         auto& val = lane[(sb / 2) % 32];
         val = _mm256_fmadd_ps(g, _mm256_load_ps(a.d), val);
-        v += 32;
-        g = q8_four(b, v, 0);
-        for (int t = 4; t < 32; t += 4)
-            g = _mm256_add_ps(g, q8_four(b, v, t));
-        val = _mm256_fmadd_ps(g, _mm256_load_ps(b.d), val);
+        if (sb + 1 < n_sb) {
+            const Q8Block& b = p[sb + 1];
+            v += 32;
+            g = q8_four(b, v, 0);
+            for (int t = 4; t < 32; t += 4)
+                g = _mm256_add_ps(g, q8_four(b, v, t));
+            val = _mm256_fmadd_ps(g, _mm256_load_ps(b.d), val);
+        }
     }
     for (int step = 16; step > 0; step /= 2)
         for (int i = 0; i < step; ++i)
@@ -183,18 +186,23 @@ void gate_up_rows(void* payload) {
 void down_rows(void* payload) {
     const auto& L = *static_cast<PackedLayer*>(payload);
     const int tiles = L.C / 8;
-    for (int j = 0; j < L.K * L.F; j += 8)
-        _mm256_storeu_ps(L.hidden32 + j, _mm256_cvtph_ps(_mm_loadu_si128((const __m128i*)(L.hidden + j))));
-#pragma omp parallel for num_threads(L.nthreads) schedule(static)
-    for (int r = 0; r < L.K * tiles; ++r) {
-        int pick = r / tiles, expert = L.picks[pick];
-        if (L.q8) {
-            const auto* a = (Q8Block*)L.parts[2] + ((size_t)expert * tiles + r % tiles) * (L.F / 32);
-            q8_rows(a, L.hidden32 + (size_t)pick * L.F, L.F, L.y + 8 * r);
-            continue;
+    const int n_hid = L.K * L.F;
+#pragma omp parallel num_threads(L.nthreads)
+    {
+#pragma omp for schedule(static)
+        for (int j = 0; j < n_hid; j += 8)
+            _mm256_storeu_ps(L.hidden32 + j, _mm256_cvtph_ps(_mm_loadu_si128((const __m128i*)(L.hidden + j))));
+#pragma omp for schedule(static)
+        for (int r = 0; r < L.K * tiles; ++r) {
+            int pick = r / tiles, expert = L.picks[pick];
+            if (L.q8) {
+                const auto* a = (Q8Block*)L.parts[2] + ((size_t)expert * tiles + r % tiles) * (L.F / 32);
+                q8_rows(a, L.hidden32 + (size_t)pick * L.F, L.F, L.y + 8 * r);
+                continue;
+            }
+            const Block* b = L.parts[2] + ((size_t)expert * tiles + r % tiles) * (L.F / 16);
+            nvfp4_rows8(b, L.hidden32 + (size_t)pick * L.F, L.F, L.y + 8 * r);
         }
-        const Block* b = L.parts[2] + ((size_t)expert * tiles + r % tiles) * (L.F / 16);
-        nvfp4_rows8(b, L.hidden32 + (size_t)pick * L.F, L.F, L.y + 8 * r);
     }
 }
 

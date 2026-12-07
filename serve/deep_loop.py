@@ -242,83 +242,209 @@ def _engine_multi(svc: Any) -> int:
     return int(m) if isinstance(m, int) and m > 0 else 0
 
 
+def _safe_float(val: Any, default: float) -> float:
+    if val is None or isinstance(val, bool):
+        return default
+    try:
+        f = float(val)
+    except (TypeError, ValueError, OverflowError):
+        return default
+    return f if math.isfinite(f) else default
+
+
+def _safe_int(val: Any, default: int) -> int:
+    if val is None or isinstance(val, bool):
+        return default
+    if isinstance(val, int):
+        return val
+    try:
+        if isinstance(val, float):
+            return int(val) if math.isfinite(val) else default
+        s = str(val).strip()
+        if not s:
+            return default
+        return int(s)
+    except (TypeError, ValueError, OverflowError):
+        try:
+            f = float(val)
+            return int(f) if math.isfinite(f) else default
+        except (TypeError, ValueError, OverflowError):
+            return default
+
+
+def _safe_bool(val: Any, default: bool) -> bool:
+    if val is None:
+        return default
+    if isinstance(val, bool):
+        return val
+    if isinstance(val, str):
+        low = val.strip().lower()
+        if low in ("1", "true", "yes", "on"):
+            return True
+        if low in ("0", "false", "no", "off", ""):
+            return False
+    if isinstance(val, (int, float)):
+        if isinstance(val, float) and not math.isfinite(val):
+            return default
+        return bool(val)
+    return bool(val)
+
+
+@dataclass
+class DeepConfig:
+    n: int = DEFAULT_N
+    temperature: float = DEFAULT_TEMP
+    top_p: float = DEFAULT_TOP_P
+    min_p: float = DEFAULT_MIN_P
+    verifier: bool = True
+    verifier_temperature: float = DEFAULT_VERIFIER_TEMP
+    max_snippet_chars: int = DEFAULT_MAX_SNIPPET_CHARS
+    max_reasoning_chars: int = DEFAULT_MAX_REASONING_CHARS
+    think_budget_ratio: float = DEFAULT_THINK_BUDGET_RATIO
+    think_budget_cap: int = DEFAULT_THINK_BUDGET_CAP
+    confidence: bool = True
+    top_logprobs: int = DEEPCONF_TOP_K
+    window: int = DEEPCONF_WINDOW
+    abort_warmup: int = DEEPCONF_WARMUP
+    abort_ratio: float = DEEPCONF_ABORT_RATIO
+    early_exit_conf: float = DEEPCONF_EARLY_EXIT_CONF
+    solo_exit_conf: float = DEEPCONF_SOLO_EXIT_CONF
+    parallel: bool = True
+    ladder: bool = True
+    hedge_delay_s: float = 1.2
+    python_tool: bool | None = None
+    max_python_rounds: int = DEFAULT_MAX_PYTHON_ROUNDS
+    cisc_beta: float = CISC_BETA
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any] | None) -> DeepConfig:
+        if not isinstance(data, dict):
+            req: dict[str, Any] = {}
+            raw: dict[str, Any] = {}
+        elif isinstance(data.get("deep_loop"), dict):
+            req = data
+            raw = data["deep_loop"]
+        elif "deep_loop" in data or "model" in data or "messages" in data:
+            req = data
+            raw = {}
+        else:
+            req = {}
+            raw = data
+
+        n = max(MIN_N, min(MAX_N, _safe_int(raw.get("n"), DEFAULT_N)))
+
+        temp: float | None = None
+        if "temperature" in raw and raw["temperature"] is not None:
+            cand_t = _safe_float(raw["temperature"], -1.0)
+            if cand_t > 0.0:
+                temp = min(5.0, cand_t)
+        if temp is None:
+            req_temp = _safe_float(req.get("temperature"), -1.0)
+            # In deep mode, default/greedy (None or 0) upgrades to official Inkling sampling (1.0)
+            # so the N candidates actually explore distinct reasoning paths.
+            temp = min(5.0, req_temp) if req_temp > 0.0 else DEFAULT_TEMP
+
+        top_p: float | None = None
+        if "top_p" in raw and raw["top_p"] is not None:
+            cand_tp = _safe_float(raw["top_p"], -1.0)
+            if 0.0 < cand_tp <= 1.0:
+                top_p = cand_tp
+        if top_p is None:
+            req_tp = _safe_float(req.get("top_p"), -1.0)
+            top_p = req_tp if 0.0 < req_tp <= 1.0 else DEFAULT_TOP_P
+
+        min_p: float | None = None
+        if "min_p" in raw and raw["min_p"] is not None:
+            cand_mp = _safe_float(raw["min_p"], -1.0)
+            if cand_mp >= 0.0:
+                min_p = max(0.0, min(0.99, cand_mp))
+        if min_p is None:
+            req_mp = _safe_float(req.get("min_p"), -1.0)
+            min_p = req_mp if 0.0 <= req_mp < 1.0 else DEFAULT_MIN_P
+
+        v_temp = max(0.0, min(2.0, _safe_float(raw.get("verifier_temperature"), DEFAULT_VERIFIER_TEMP)))
+        verifier = _safe_bool(raw.get("verifier"), True)
+        max_snippet = max(400, min(8000, _safe_int(raw.get("max_snippet_chars"), DEFAULT_MAX_SNIPPET_CHARS)))
+        max_reasoning = max(0, min(4000, _safe_int(raw.get("max_reasoning_chars"), DEFAULT_MAX_REASONING_CHARS)))
+        think_budget_ratio = max(
+            0.0, min(0.95, _safe_float(raw.get("think_budget_ratio"), DEFAULT_THINK_BUDGET_RATIO))
+        )
+        think_budget_cap = max(256, _safe_int(raw.get("think_budget_cap"), DEFAULT_THINK_BUDGET_CAP))
+        confidence = _safe_bool(raw.get("confidence"), True)
+        top_k = max(1, min(20, _safe_int(raw.get("top_logprobs"), DEEPCONF_TOP_K)))
+        window = max(8, min(1024, _safe_int(raw.get("window"), DEEPCONF_WINDOW)))
+        abort_warmup = max(window, min(4096, _safe_int(raw.get("abort_warmup"), DEEPCONF_WARMUP)))
+        abort_ratio = max(0.0, min(0.95, _safe_float(raw.get("abort_ratio"), DEEPCONF_ABORT_RATIO)))
+        early_exit_conf = max(0.0, _safe_float(raw.get("early_exit_conf"), DEEPCONF_EARLY_EXIT_CONF))
+        solo_exit_conf = max(0.0, _safe_float(raw.get("solo_exit_conf"), DEEPCONF_SOLO_EXIT_CONF))
+        parallel = _safe_bool(raw.get("parallel"), True)
+        ladder = _safe_bool(raw.get("ladder"), True)
+        hedge_delay_s = max(0.0, min(30.0, _safe_float(raw.get("hedge_delay_s"), 1.2)))
+        python_tool = (
+            _safe_bool(raw["python_tool"], False)
+            if ("python_tool" in raw and raw["python_tool"] is not None)
+            else None
+        )
+        max_python_rounds = max(0, min(4, _safe_int(raw.get("max_python_rounds"), DEFAULT_MAX_PYTHON_ROUNDS)))
+        cisc_beta = max(0.05, min(3.0, _safe_float(raw.get("cisc_beta"), CISC_BETA)))
+
+        return cls(
+            n=n,
+            temperature=temp,
+            top_p=top_p,
+            min_p=min_p,
+            verifier=verifier,
+            verifier_temperature=v_temp,
+            max_snippet_chars=max_snippet,
+            max_reasoning_chars=max_reasoning,
+            think_budget_ratio=think_budget_ratio,
+            think_budget_cap=think_budget_cap,
+            confidence=confidence,
+            top_logprobs=top_k,
+            window=window,
+            abort_warmup=abort_warmup,
+            abort_ratio=abort_ratio,
+            early_exit_conf=early_exit_conf,
+            solo_exit_conf=solo_exit_conf,
+            parallel=parallel,
+            ladder=ladder,
+            hedge_delay_s=hedge_delay_s,
+            python_tool=python_tool,
+            max_python_rounds=max_python_rounds,
+            cisc_beta=cisc_beta,
+        )
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "n": self.n,
+            "temperature": self.temperature,
+            "top_p": self.top_p,
+            "min_p": self.min_p,
+            "verifier": self.verifier,
+            "verifier_temperature": self.verifier_temperature,
+            "max_snippet_chars": self.max_snippet_chars,
+            "max_reasoning_chars": self.max_reasoning_chars,
+            "think_budget_ratio": self.think_budget_ratio,
+            "think_budget_cap": self.think_budget_cap,
+            "confidence": self.confidence,
+            "top_logprobs": self.top_logprobs,
+            "window": self.window,
+            "abort_warmup": self.abort_warmup,
+            "abort_ratio": self.abort_ratio,
+            "early_exit_conf": self.early_exit_conf,
+            "solo_exit_conf": self.solo_exit_conf,
+            "parallel": self.parallel,
+            "ladder": self.ladder,
+            "hedge_delay_s": self.hedge_delay_s,
+            "python_tool": self.python_tool,
+            "max_python_rounds": self.max_python_rounds,
+            "cisc_beta": self.cisc_beta,
+        }
+
+
 def deep_options(req: dict) -> dict[str, Any]:
     """Resolve effective deep-loop + DeepConf parameters from a request."""
-    raw = req.get("deep_loop") if isinstance(req.get("deep_loop"), dict) else {}
-    try:
-        n = int(raw.get("n", DEFAULT_N))
-    except (TypeError, ValueError):
-        n = DEFAULT_N
-    n = max(MIN_N, min(MAX_N, n))
-
-    req_temp = req.get("temperature")
-    if "temperature" in raw and raw["temperature"] is not None:
-        temp = float(raw["temperature"])
-    elif isinstance(req_temp, (int, float)) and req_temp > 0:
-        temp = float(req_temp)
-    else:
-        # In deep mode, default/greedy (None or 0) upgrades to official Inkling sampling (1.0)
-        # so the N candidates actually explore distinct reasoning paths.
-        temp = DEFAULT_TEMP
-
-    req_top_p = req.get("top_p")
-    if "top_p" in raw and raw["top_p"] is not None:
-        top_p = float(raw["top_p"])
-    elif isinstance(req_top_p, (int, float)) and 0 < req_top_p <= 1.0:
-        top_p = float(req_top_p)
-    else:
-        top_p = DEFAULT_TOP_P
-
-    req_min_p = req.get("min_p")
-    if "min_p" in raw and raw["min_p"] is not None:
-        min_p = max(0.0, min(0.99, float(raw["min_p"])))
-    elif isinstance(req_min_p, (int, float)) and 0.0 <= req_min_p < 1.0:
-        min_p = float(req_min_p)
-    else:
-        min_p = DEFAULT_MIN_P
-
-    v_temp = float(raw.get("verifier_temperature", DEFAULT_VERIFIER_TEMP))
-    verifier = bool(raw.get("verifier", True))
-    max_snippet = max(400, min(8000, int(raw.get("max_snippet_chars", DEFAULT_MAX_SNIPPET_CHARS))))
-    max_reasoning = max(0, min(4000, int(raw.get("max_reasoning_chars", DEFAULT_MAX_REASONING_CHARS))))
-    think_budget_ratio = max(0.0, min(0.95, float(raw.get("think_budget_ratio", DEFAULT_THINK_BUDGET_RATIO))))
-    think_budget_cap = max(256, int(raw.get("think_budget_cap", DEFAULT_THINK_BUDGET_CAP)))
-    confidence = bool(raw.get("confidence", True))
-    top_k = max(1, min(20, int(raw.get("top_logprobs", DEEPCONF_TOP_K))))
-    window = max(8, min(1024, int(raw.get("window", DEEPCONF_WINDOW))))
-    abort_warmup = max(window, min(4096, int(raw.get("abort_warmup", DEEPCONF_WARMUP))))
-    abort_ratio = max(0.0, min(0.95, float(raw.get("abort_ratio", DEEPCONF_ABORT_RATIO))))
-    early_exit_conf = max(0.0, float(raw.get("early_exit_conf", DEEPCONF_EARLY_EXIT_CONF)))
-    solo_exit_conf = max(0.0, float(raw.get("solo_exit_conf", DEEPCONF_SOLO_EXIT_CONF)))
-    parallel = bool(raw.get("parallel", True))
-    ladder = bool(raw.get("ladder", True))
-    python_tool = raw.get("python_tool") if "python_tool" in raw else None
-    max_python_rounds = max(0, min(4, int(raw.get("max_python_rounds", DEFAULT_MAX_PYTHON_ROUNDS))))
-    cisc_beta = max(0.05, min(3.0, float(raw.get("cisc_beta", CISC_BETA))))
-    return {
-        "n": n,
-        "temperature": temp,
-        "top_p": top_p,
-        "min_p": min_p,
-        "verifier": verifier,
-        "verifier_temperature": v_temp,
-        "max_snippet_chars": max_snippet,
-        "max_reasoning_chars": max_reasoning,
-        "think_budget_ratio": think_budget_ratio,
-        "think_budget_cap": think_budget_cap,
-        "confidence": confidence,
-        "top_logprobs": top_k,
-        "window": window,
-        "abort_warmup": abort_warmup,
-        "abort_ratio": abort_ratio,
-        "early_exit_conf": early_exit_conf,
-        "solo_exit_conf": solo_exit_conf,
-        "parallel": parallel,
-        "ladder": ladder,
-        "python_tool": python_tool,
-        "max_python_rounds": max_python_rounds,
-        "cisc_beta": cisc_beta,
-    }
+    return DeepConfig.from_dict(req).to_dict()
 
 
 def token_confidence(entry: dict[str, Any]) -> float | None:
@@ -399,14 +525,14 @@ class ConfidenceTracker:
 
 
 class _LinkedEvent:
-    """Per-pass cancel event that fires when either parent cancel OR online early-abort triggers."""
+    """Per-pass/per-scope cancel event that fires when any parent cancel OR local early-abort triggers."""
 
-    def __init__(self, parent: Any):
-        self._parent = parent
+    def __init__(self, *parents: Any):
+        self._parents = tuple(p for p in parents if p is not None)
         self._local = threading.Event()
 
     def is_set(self) -> bool:
-        return self._local.is_set() or (self._parent is not None and self._parent.is_set())
+        return self._local.is_set() or any(p.is_set() for p in self._parents)
 
     def set(self) -> None:
         self._local.set()
@@ -635,7 +761,7 @@ def _extract_pure_py_func(text: str) -> tuple[str, int, str] | None:
 
 def _codet_behavioral_keys(cands: list[Candidate]) -> dict[int, tuple[str, Any]]:
     """Cluster Python-function candidates by actual input/output equivalence inside `py_sandbox`."""
-    if not getattr(py_sandbox, "_HAS_BWRAP", False) or len(cands) < 2:
+    if not py_sandbox._probe_bwrap() or len(cands) < 2:
         return {}
     extracted: list[tuple[int, str, int, str]] = []
     for c in cands:
@@ -670,8 +796,8 @@ def _codet_behavioral_keys(cands: list[Candidate]) -> dict[int, tuple[str, Any]]
             )
         harness_lines.append(f"results[{idx!r}] = out_{idx}")
     harness_lines.append("print(json.dumps(results))")
-    raw = py_sandbox.run_python_sandboxed("\n".join(harness_lines), timeout_s=1.5)
-    if not raw or raw.startswith("[error") or raw.startswith("[timeout"):
+    raw = py_sandbox.run_python_sandboxed("\n".join(harness_lines), cpu_limit_s=1.5, wall_timeout_s=3.0)
+    if not raw or raw.startswith("ERROR:"):
         return {}
     try:
         parsed = json.loads(raw.splitlines()[-1])
@@ -683,6 +809,45 @@ def _codet_behavioral_keys(cands: list[Candidate]) -> dict[int, tuple[str, Any]]
         if isinstance(vec, list) and any(item[0] == "ok" for item in vec if isinstance(item, list) and len(item) == 2):
             out_map[idx] = ("py_codet", (target_name, tuple(tuple(x) for x in vec)))
     return out_map
+
+
+def _codet_consensus_pick(cands: list[Candidate], *, cisc_beta: float = CISC_BETA) -> Candidate | None:
+    """Pick the winning candidate when >= 2 Python-function candidates share behavioral I/O equivalence."""
+    codet_map = _codet_behavioral_keys(cands)
+    if not codet_map:
+        return None
+    counts = Counter(codet_map.values())
+    top_key, top_cnt = counts.most_common(1)[0]
+    if top_cnt < 2:
+        return None
+    # Rank behavioral clusters of size >= 2 (or CISC-weighted across clusters when >= 2 agree)
+    matching_keys = {k for k, cnt in counts.items() if cnt >= 2}
+    use_conf = any(
+        c.min_group_conf is not None and c.confidence_tokens > 0
+        for c in cands
+        if codet_map.get(c.index) in matching_keys
+    )
+    best_key = top_key
+    if use_conf and len(matching_keys) > 1:
+        confs = [
+            float(c.min_group_conf)
+            for c in cands
+            if codet_map.get(c.index) in matching_keys and c.min_group_conf is not None and c.confidence_tokens > 0
+        ]
+        max_c = max(confs) if confs else 0.0
+        weights: dict[tuple[str, Any], float] = {}
+        for c in cands:
+            k = codet_map.get(c.index)
+            if k not in matching_keys:
+                continue
+            if c.min_group_conf is not None and c.confidence_tokens > 0:
+                w = math.exp(cisc_beta * (float(c.min_group_conf) - max_c))
+            else:
+                w = math.exp(cisc_beta * (0.0 - max_c))
+            weights[k] = weights.get(k, 0.0) + max(DEEPCONF_MIN_WEIGHT * 1e-3, w)
+        best_key = max(weights.items(), key=lambda kv: (kv[1], counts[kv[0]]))[0]
+    resolved = {id(c): codet_map.get(c.index) for c in cands}
+    return pick_best_candidate(cands, best_key, resolved_keys=resolved)
 
 
 def _prose_signature(text: str) -> tuple[set[str], set[str], set[str], str]:
@@ -717,16 +882,20 @@ def _prose_similar(sig_a: tuple[set[str], set[str], set[str], str], sig_b: tuple
 def _augment_open_ended_keys(
     surviving: list[Candidate], keys: list[tuple[str, Any] | None]
 ) -> list[tuple[str, Any] | None]:
-    """Resolve `None` consensus keys via CodeT behavioral equivalence or strict numeric-vetoed prose clustering."""
-    unresolved = [c for c, k in zip(surviving, keys) if k is None]
-    if len(unresolved) < 2:
+    """Resolve `None` (or non-unanimous `py_ast`) consensus keys via CodeT behavioral equivalence or prose clustering."""
+    has_unanimous_key = all(k is not None for k in keys) and len(set(keys)) == 1
+    if has_unanimous_key:
         return keys
+    code_candidates = [c for c, k in zip(surviving, keys) if k is None or k[0] == "py_ast"]
     out = list(keys)
-    codet_map = _codet_behavioral_keys(unresolved)
-    if codet_map:
-        for i, c in enumerate(surviving):
-            if out[i] is None and c.index in codet_map:
-                out[i] = codet_map[c.index]
+    if len(code_candidates) >= 2:
+        codet_map = _codet_behavioral_keys(code_candidates)
+        if codet_map:
+            codet_counts = Counter(codet_map.values())
+            for i, c in enumerate(surviving):
+                ck = codet_map.get(c.index)
+                if ck is not None and (out[i] is None or codet_counts[ck] >= 2):
+                    out[i] = ck
     still_none = [i for i, k in enumerate(out) if k is None and len((surviving[i].content or "").strip()) > 120]
     if len(still_none) >= 2:
         sigs = {i: _prose_signature(surviving[i].content) for i in still_none}
@@ -1210,12 +1379,19 @@ def _collect_run_with_python(
                 cur_msgs, round_tools, cur_kw, max_new, guard=svc._loop_guard_on(sampling)
             )
         round_sampling = dict(sampling)
-        cur_emb = getattr(getattr(svc, "embeddings", None), "path", None)
-        if cur_emb:
-            round_sampling["_embeddings"] = cur_emb
-        else:
-            round_sampling.pop("_embeddings", None)
+        local_emb = getattr(getattr(svc, "embeddings", None), "path", None)
+        emb_path = sampling.get("_embeddings") or local_emb
+        keep_parent_emb = bool(emb_path and emb_path == sampling.get("_embeddings") and sampling.get("_keep_embeddings"))
+        round_sampling.pop("_embeddings", None)
         round_sampling.pop("_keep_embeddings", None)
+        if local_emb and local_emb != emb_path:
+            Path(local_emb).unlink(missing_ok=True)
+            if getattr(getattr(svc, "embeddings", None), "path", None) == local_emb:
+                svc.embeddings.path = None
+        if emb_path:
+            round_sampling["_embeddings"] = emb_path
+            if keep_parent_emb or rnd < max_python_rounds:
+                round_sampling["_keep_embeddings"] = True
         round_sampling["_blocked"] = cur_kw.get("_blocked")
         round_sampling["_think_resume"] = cur_kw.get("_think_resume")
         round_sampling["_think_max"] = cur_kw.get("_think_max")
@@ -1332,6 +1508,43 @@ def run_deep(svc, messages, tools, kw, ids, thinking, max_new, sampling, cancel)
 
 def _run_deep_inner(
     svc, messages, tools, kw, ids, thinking, max_new, sampling, cancel, initial_emb=None
+) -> Iterator[tuple[str, Any]]:
+    disconnect_cancel = threading.Event()
+    scope_cancel = _LinkedEvent(cancel, disconnect_cancel)
+    spawned_threads: list[threading.Thread] = []
+    try:
+        yield from _run_deep_core(
+            svc,
+            messages,
+            tools,
+            kw,
+            ids,
+            thinking,
+            max_new,
+            sampling,
+            scope_cancel,
+            spawned_threads,
+            initial_emb=initial_emb,
+        )
+    finally:
+        disconnect_cancel.set()
+        for th in spawned_threads:
+            if th.is_alive():
+                th.join(timeout=1.0)
+
+
+def _run_deep_core(
+    svc,
+    messages,
+    tools,
+    kw,
+    ids,
+    thinking,
+    max_new,
+    sampling,
+    cancel,
+    spawned_threads: list[threading.Thread],
+    initial_emb=None,
 ) -> Iterator[tuple[str, Any]]:
     t0 = time.monotonic()
     opts = deep_options(sampling or {})
@@ -1609,6 +1822,7 @@ def _run_deep_inner(
         events_out: list[tuple[str, Any]] = []
         p0_live = bool(live_stream_on)
         th0 = threading.Thread(target=_worker, args=(0, p0_live), daemon=True)
+        spawned_threads.append(th0)
         t_p0 = time.monotonic()
         th0.start()
         p0_eof = not p0_live
@@ -1643,6 +1857,7 @@ def _run_deep_inner(
                 wave_idxs = list(range(idx_cursor, min(n, idx_cursor + cap_now)))
                 idx_cursor += len(wave_idxs)
                 threads = [threading.Thread(target=_worker, args=(idx, False), daemon=True) for idx in wave_idxs]
+                spawned_threads.extend(threads)
                 for th in threads:
                     th.start()
                 watch = ([th0] if th0.is_alive() else []) + threads
@@ -1741,7 +1956,6 @@ def _run_deep_inner(
                 and cand.min_group_conf >= opts["solo_exit_conf"]
             ):
                 solo_conf_exit = True
-                break
                 break
 
             # Tool-call fast path: if 2/2 passes produce identical non-blocked tool calls, no need for pass 3.

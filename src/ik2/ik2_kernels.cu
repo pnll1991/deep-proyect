@@ -4445,20 +4445,22 @@ __global__ void __launch_bounds__(128, 4)
 draft_attn_part_kernel(const float* __restrict__ q, const KVT* __restrict__ kc, const KVT* __restrict__ vc, int k_lo,
                        int k_hi, const float* __restrict__ kb, const float* __restrict__ vb, int nq, int H, int Hkv,
                        float scale, int per, float* __restrict__ part_o, float2* __restrict__ part_ml, int cap,
-                       const int* __restrict__ pos_d = nullptr, int window = 0, int S_tot = 1) {
+                       const int* __restrict__ pos_d = nullptr, int window = 0, int S_tot = 1,
+                       float k_mul = 1.0f, float v_mul = 1.0f, int nb = -1) {
     __shared__ float Ks[kDraftBK][132];   // 8 * 132 * 4 = 4,224 B (bank-conflict-free float4 reads)
     __shared__ float Vs[kDraftBK][132];   // 8 * 132 * 4 = 4,224 B
     const int g = blockIdx.x, sp = blockIdx.y, qc = blockIdx.z;
     const int R = H / Hkv, Q_tot = R * nq;
     const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
     const int KD = Hkv * 128;
+    const int n_blk = nb >= 0 ? nb : nq;
     if (pos_d) {
         k_hi = *pos_d;
         k_lo = max(0, k_hi - window);
-        const int nk_d = (k_hi - k_lo) + nq;
+        const int nk_d = (k_hi - k_lo) + n_blk;
         per = (nk_d + S_tot - 1) / S_tot;
     }
-    const int nc = k_hi - k_lo, nk = nc + nq;
+    const int nc = k_hi - k_lo, nk = nc + n_blk;
     const int j0 = min(nk, sp * per), j1 = min(nk, j0 + per), n = j1 - j0;
 
     float4 q_reg[kDraftQPerWarp];
@@ -4496,7 +4498,28 @@ draft_attn_part_kernel(const float* __restrict__ q, const KVT* __restrict__ kc, 
             const int j = j0 + t0 + lrow;
             if (j < nc) {
                 const size_t base_off = (size_t) ((k_lo + j) % cap) * KD + (size_t) g * 128 + lcol8;
-                if constexpr (sizeof(KVT) == 2) {
+                if constexpr (sizeof(KVT) == 1) {
+                    auto store_fp8x8 = [&](float* dst, const KVT* p, float mul) {
+                        uint2 u;
+                        if ((((uintptr_t) p) & 7) == 0) {
+                            u = __ldg((const uint2*) p);
+                        } else {
+                            const uint8_t* b = (const uint8_t*) p;
+                            u.x = (uint32_t) b[0] | ((uint32_t) b[1] << 8) | ((uint32_t) b[2] << 16) |
+                                  ((uint32_t) b[3] << 24);
+                            u.y = (uint32_t) b[4] | ((uint32_t) b[5] << 8) | ((uint32_t) b[6] << 16) |
+                                  ((uint32_t) b[7] << 24);
+                        }
+                        const float2 a = e4m3fnx2_to_f2((uint16_t) (u.x & 0xFFFFu));
+                        const float2 b = e4m3fnx2_to_f2((uint16_t) (u.x >> 16));
+                        const float2 c = e4m3fnx2_to_f2((uint16_t) (u.y & 0xFFFFu));
+                        const float2 d = e4m3fnx2_to_f2((uint16_t) (u.y >> 16));
+                        *(float4*) (dst + 0) = make_float4(a.x * mul, a.y * mul, b.x * mul, b.y * mul);
+                        *(float4*) (dst + 4) = make_float4(c.x * mul, c.y * mul, d.x * mul, d.y * mul);
+                    };
+                    store_fp8x8(&Ks[lrow][lcol8], kc + base_off, k_mul);
+                    store_fp8x8(&Vs[lrow][lcol8], vc + base_off, v_mul);
+                } else if constexpr (sizeof(KVT) == 2) {
                     const uint4 kv8 = __ldg((const uint4*) (kc + base_off));
                     const uint4 vv8 = __ldg((const uint4*) (vc + base_off));
                     auto store_u4 = [&](float* dst, uint4 u) {
@@ -4510,6 +4533,7 @@ draft_attn_part_kernel(const float* __restrict__ q, const KVT* __restrict__ kc, 
                     store_u4(&Ks[lrow][lcol8], kv8);
                     store_u4(&Vs[lrow][lcol8], vv8);
                 } else {
+                    static_assert(sizeof(KVT) == 4, "unexpected KVT element size");
                     const float* kp = (const float*) (kc + base_off);
                     const float* vp = (const float*) (vc + base_off);
                     *(float4*) (&Ks[lrow][lcol8 + 0]) = __ldg((const float4*) (kp + 0));
@@ -4627,6 +4651,7 @@ draft_attn_mma_kernel(const float* __restrict__ q, const KVT* __restrict__ kc, c
     const int nc = k_hi - k_lo;
     const int lane = threadIdx.x & 31, gr = lane >> 2, tq = lane & 3;
     const int g = blockIdx.x, R = H / Hkv, KD = Hkv * kFaD, NC = nq * R, QH = nq * H;
+    const int q_base = (int) blockIdx.z * (8 * NT);
     const int w = blockIdx.y * kWaNW + (threadIdx.x >> 5);
     const int n_steps = (nc + 15) >> 4, n_act = min(n_split * kWaNW, n_steps);
     if (w >= n_act) return;
@@ -4637,7 +4662,7 @@ draft_attn_mma_kernel(const float* __restrict__ q, const KVT* __restrict__ kc, c
     bool q_ok[NT];
 #pragma unroll
     for (int j = 0; j < NT; ++j) {
-        const int cq = j * 8 + gr;
+        const int cq = q_base + j * 8 + gr;
         q_ok[j] = cq < NC;
         const int qi = q_ok[j] ? cq / R : 0, hq = q_ok[j] ? cq % R : 0;
         const float4* qr = (const float4*) (q + ((size_t) qi * H + g * R + hq) * kFaD);
@@ -4700,7 +4725,7 @@ draft_attn_mma_kernel(const float* __restrict__ q, const KVT* __restrict__ kc, c
             float sa[4] = {0.0f, 0.0f, 0.0f, 0.0f}, sb[4] = {0.0f, 0.0f, 0.0f, 0.0f};
 #pragma unroll
             for (int kk = 0; kk < kFaD / 16; ++kk) mma16816((kk & 1) ? sb : sa, ka[kk], qf[j][kk][0], qf[j][kk][1]);
-            const bool a_ok = j * 8 + 2 * tq < NC, b_ok = j * 8 + 2 * tq + 1 < NC;
+            const bool a_ok = q_base + j * 8 + 2 * tq < NC, b_ok = q_base + j * 8 + 2 * tq + 1 < NC;
             const float c0 = (a_ok && v0k) ? (sa[0] + sb[0]) * sc : -INFINITY;
             const float c1 = (b_ok && v0k) ? (sa[1] + sb[1]) * sc : -INFINITY;
             const float c2 = (a_ok && v1k) ? (sa[2] + sb[2]) * sc : -INFINITY;
@@ -4777,7 +4802,7 @@ draft_attn_mma_kernel(const float* __restrict__ q, const KVT* __restrict__ kc, c
             la[j] += __shfl_xor_sync(0xffffffffu, la[j], sh);
             lb[j] += __shfl_xor_sync(0xffffffffu, lb[j], sh);
         }
-        const int ca = j * 8 + 2 * tq, cb = ca + 1;
+        const int ca = q_base + j * 8 + 2 * tq, cb = ca + 1;
         if (ca < NC) {
             const size_t ix = (size_t) w * QH + (size_t) (ca / R) * H + g * R + ca % R;
             float* op = o_part + ix * kFaD + gr * 16;
@@ -5807,7 +5832,7 @@ attn_block_mma_kernel(const uint16_t* __restrict__ q16, const KVT* __restrict__ 
             la[j] += __shfl_xor_sync(0xffffffffu, la[j], sh);
             lb[j] += __shfl_xor_sync(0xffffffffu, lb[j], sh);
         }
-        const int ca = j * 8 + 2 * tq, cb = ca + 1;
+        const int ca = q_base + j * 8 + 2 * tq, cb = ca + 1;
         // the warp's partials: o_part [warp][T][H][D], ml_part [warp][T][H]
         const float v_fix = F8 ? e4m3_s8_inv() : 1.0f;
         if (ca < NC) {
@@ -7311,14 +7336,16 @@ static bool draft_attn_mma_launch(const float* q, const KVT* kc, const KVT* vc, 
     } else {
         static const bool on = !(getenv("IK2_DRAFT_ATTN") && !std::strcmp(getenv("IK2_DRAFT_ATTN"), "scalar"));
         const int ctx_span = par ? span : (k_hi - k_lo);
-        if (!on || arch_class() < 80 || H % Hkv || nq * (H / Hkv) > 8 * kDaNT || (cap > 0 && cap < 16) ||
-            (sizeof(KVT) == 2 && ctx_span <= 1024) ||
+        if (!on || arch_class() < 80 || H <= 0 || Hkv <= 0 || H % Hkv || nq <= 0 || nq > kDraftQ ||
+            (cap > 0 && cap < 16) || (sizeof(KVT) == 2 && ctx_span <= 1024) ||
             (((uintptr_t) q | (uintptr_t) kc | (uintptr_t) vc) & 15))
             return false;
-        const int ns = draft_attn_mma_blocks(Hkv);
+        const int R = H / Hkv;
+        const int q_tiles = (nq * R + 8 * kDaNT - 1) / (8 * kDaNT);
+        const int ns = draft_attn_mma_blocks(Hkv * q_tiles);
         float* o_part = scratch;
         float2* ml_part = (float2*) (o_part + (size_t) ns * kWaNW * nq * H * kFaD);
-        draft_attn_mma_kernel<KVT><<<dim3((unsigned) Hkv, (unsigned) ns), kWaNW * 32, 0, s>>>(
+        draft_attn_mma_kernel<KVT><<<dim3((unsigned) Hkv, (unsigned) ns, (unsigned) q_tiles), kWaNW * 32, 0, s>>>(
             q, kc, vc, k_lo, k_hi, nq, H, Hkv, scale * k_mul, ns, o_part, ml_part, cap > 0 ? cap : (1 << 30), par, span);
         check("draft_attn (tensor cores)");
         draft_attn_mma_merge_kernel<sizeof(KVT) == 1><<<dim3((unsigned) H, (unsigned) nq), kFaD, 0, s>>>(
@@ -7329,28 +7356,49 @@ static bool draft_attn_mma_launch(const float* q, const KVT* kc, const KVT* vc, 
 }
 
 template <class KVT>
+static void draft_attn_scalar_fallback(const float* q, const KVT* kc, const KVT* vc, int k_lo, int k_hi,
+                                       const int* pos_d, int window, int S_hint, const float* kb, const float* vb,
+                                       int nq, int H, int Hkv, float scale, float* scratch, float* out,
+                                       cudaStream_t s, int cap, float k_mul, float v_mul) {
+    if (nq <= 0) return;
+    const int R = H / Hkv;
+    const int eff_cap = cap > 0 ? cap : (1 << 30);
+    for (int q0 = 0; q0 < nq; q0 += kDraftQ) {
+        const int cur_nq = std::min(kDraftQ, nq - q0);
+        const float* q_slice = q + (size_t) q0 * H * 128;
+        float* out_slice = out + (size_t) q0 * H * 128;
+        const int Q_tot = R * cur_nq;
+        const int q_chunks = (Q_tot + 4 * kDraftQPerWarp - 1) / (4 * kDraftQPerWarp);
+        int S = 1, per = 0;
+        if (pos_d) {
+            S = std::max(1, std::min(64, S_hint));
+        } else {
+            const int nk = k_hi - k_lo + nq;
+            S = std::max(1, std::min(64, (nk + 127) / 128));
+            per = (nk + S - 1) / S;
+        }
+        float* part_o = scratch;
+        float2* part_ml = (float2*) (part_o + (size_t) S * H * kDraftQ * 128);
+        draft_attn_part_kernel<KVT><<<dim3((unsigned) Hkv, (unsigned) S, (unsigned) q_chunks), 128, 0, s>>>(
+            q_slice, kc, vc, k_lo, k_hi, kb, vb, cur_nq, H, Hkv, scale, per, part_o, part_ml, eff_cap, pos_d, window,
+            S, k_mul, v_mul, nq);
+        check("draft_attn (chunks)");
+        draft_attn_merge_kernel<<<dim3((unsigned) H, (unsigned) cur_nq), 128, 0, s>>>(part_o, part_ml, S, H, out_slice);
+        check("draft_attn (merge)");
+    }
+}
+
+template <class KVT>
 static void draft_attn_impl(const float* q, const KVT* kc, const KVT* vc, int k_lo, int k_hi, const float* kb,
                             const float* vb, int nq, int H, int Hkv, float scale, float* scratch, float* out,
                             cudaStream_t s, int cap, float k_mul = 1.0f, float v_mul = 1.0f) {
     // scratch: the chunks' outputs [S][H][kDraftQ][128] and (max, sum) [S][H][kDraftQ] (no global logits buffer!)
-    if (nq > kDraftQ) {
-        std::fprintf(stderr, "ik2::k::draft_attn: %d queries (at most %d)\n", nq, kDraftQ);
-        std::abort();
-    }
+    if (nq <= 0) return;
     if (draft_attn_mma_launch(q, kc, vc, k_lo, k_hi, nullptr, 0, kb, vb, nq, H, Hkv, scale, scratch, out, s, cap, k_mul,
                               v_mul))
         return;
-    const int nk = k_hi - k_lo + nq;
-    const int S = std::max(1, std::min(64, (nk + 127) / 128)), per = (nk + S - 1) / S;
-    const int R = H / Hkv, Q_tot = R * nq;
-    const int q_chunks = (Q_tot + 4 * kDraftQPerWarp - 1) / (4 * kDraftQPerWarp);
-    float* part_o = scratch;
-    float2* part_ml = (float2*) (part_o + (size_t) S * H * kDraftQ * 128);
-    draft_attn_part_kernel<KVT><<<dim3((unsigned) Hkv, (unsigned) S, (unsigned) q_chunks), 128, 0, s>>>(
-        q, kc, vc, k_lo, k_hi, kb, vb, nq, H, Hkv, scale, per, part_o, part_ml, cap > 0 ? cap : (1 << 30));
-    check("draft_attn (chunks)");
-    draft_attn_merge_kernel<<<dim3((unsigned) H, (unsigned) nq), 128, 0, s>>>(part_o, part_ml, S, H, out);
-    check("draft_attn (merge)");
+    draft_attn_scalar_fallback<KVT>(q, kc, vc, k_lo, k_hi, nullptr, 0, 0, kb, vb, nq, H, Hkv, scale, scratch, out, s,
+                                    cap, k_mul, v_mul);
 }
 void draft_attn(const float* q, const float* kc, const float* vc, int k_lo, int k_hi, const float* kb, const float* vb,
                 int nq, int H, int Hkv, float scale, float* scratch, float* out, cudaStream_t s, int cap) {
@@ -7369,23 +7417,12 @@ void draft_attn_fp8(const float* q, const uint8_t* kc, const uint8_t* vc, int k_
 void draft_attn_f16_d(const float* q, const uint16_t* kc, const uint16_t* vc, const int* pos_d, int window, int S,
                       const float* kb, const float* vb, int nq, int H, int Hkv, float scale, float* scratch,
                       float* out, cudaStream_t s, int cap) {
-    if (nq > kDraftQ) {
-        std::fprintf(stderr, "ik2::k::draft_attn_f16_d: %d queries (at most %d)\n", nq, kDraftQ);
-        std::abort();
-    }
+    if (nq <= 0) return;
     if (draft_attn_mma_launch(q, kc, vc, 0, 0, pos_d, window, kb, vb, nq, H, Hkv, scale, scratch, out, s, cap, 1.0f,
                               1.0f))
         return;
-    S = std::max(1, std::min(64, S));
-    const int R = H / Hkv, Q_tot = R * nq;
-    const int q_chunks = (Q_tot + 4 * kDraftQPerWarp - 1) / (4 * kDraftQPerWarp);
-    float* part_o = scratch;
-    float2* part_ml = (float2*) (part_o + (size_t) S * H * kDraftQ * 128);
-    draft_attn_part_kernel<uint16_t><<<dim3((unsigned) Hkv, (unsigned) S, (unsigned) q_chunks), 128, 0, s>>>(
-        q, kc, vc, 0, 0, kb, vb, nq, H, Hkv, scale, 0, part_o, part_ml, cap > 0 ? cap : (1 << 30), pos_d, window, S);
-    check("draft_attn_d (chunks)");
-    draft_attn_merge_kernel<<<dim3((unsigned) H, (unsigned) nq), 128, 0, s>>>(part_o, part_ml, S, H, out);
-    check("draft_attn_d (merge)");
+    draft_attn_scalar_fallback<uint16_t>(q, kc, vc, 0, 0, pos_d, window, S, kb, vb, nq, H, Hkv, scale, scratch, out, s,
+                                         cap, 1.0f, 1.0f);
 }
 void draft_attn_dyn_f16(const float* q, const uint16_t* kc, const uint16_t* vc, const int* par, int span,
                         const float* kb, const float* vb, int nq, int H, int Hkv, float scale, float* scratch,
@@ -7395,11 +7432,12 @@ void draft_attn_dyn_f16(const float* q, const uint16_t* kc, const uint16_t* vc, 
 void draft_attn_dyn_fp8(const float* q, const uint8_t* kc, const uint8_t* vc, const int* par, int span,
                         const float* kb, const float* vb, int nq, int H, int Hkv, float scale, float k_inv,
                         float v_inv, float* scratch, float* out, cudaStream_t s, int cap) {
-    if (!draft_attn_mma_launch(q, kc, vc, 0, 0, par, span, kb, vb, nq, H, Hkv, scale, scratch, out, s, cap, k_inv,
-                               v_inv)) {
-        std::fprintf(stderr, "ik2::k::draft_attn_dyn_fp8: requires sm_80+ aligned buffers\n");
-        std::abort();
-    }
+    if (nq <= 0) return;
+    if (draft_attn_mma_launch(q, kc, vc, 0, 0, par, span, kb, vb, nq, H, Hkv, scale, scratch, out, s, cap, k_inv,
+                              v_inv))
+        return;
+    draft_attn_scalar_fallback<uint8_t>(q, kc, vc, 0, 0, par, span, 32, kb, vb, nq, H, Hkv, scale, scratch, out, s, cap,
+                                        k_inv, v_inv);
 }
 size_t draft_attn_scratch(int H) { return (size_t) std::max(64, kDaSplitMax * kWaNW) * H * kDraftQ * (128 + 2); }
 void to_e4m3(const float* x, size_t n, float scale, uint8_t* y, cudaStream_t s) {
@@ -8628,7 +8666,7 @@ __global__ void __launch_bounds__(256)
 quest_select_pages_kernel(const uint16_t* __restrict__ q16, int q_ld, int T, int H, int KV, int D,
                           const uint32_t* __restrict__ bbox, const int* __restrict__ page_table,
                           const int* __restrict__ pos_d, int budget_pages,
-                          int* __restrict__ sparse_pt, int* __restrict__ sparse_pos) {
+                          int* __restrict__ sparse_pt, int* __restrict__ sparse_pos, int max_lp) {
     __shared__ float sc_sh[kQuestMaxLogicalPages];
     __shared__ uint8_t keep_sh[kQuestMaxLogicalPages];
     const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5, nw = blockDim.x >> 5;
@@ -8640,7 +8678,7 @@ quest_select_pages_kernel(const uint16_t* __restrict__ q16, int q_ld, int T, int
     auto pt_at = [&](int lp) { return page_table ? __ldg(page_table + lp) : lp; };
 
     if (total_pages <= budget_pages || total_pages > kQuestMaxLogicalPages) {
-        const int n_copy = min(total_pages, kQuestMaxLogicalPages);
+        const int n_copy = min(total_pages, max(0, max_lp));
         for (int lp = tid; lp < n_copy; lp += blockDim.x) sparse_pt[lp] = pt_at(lp);
         if (tid < T) sparse_pos[tid] = pos_d[tid];
         return;
@@ -8731,10 +8769,11 @@ void quest_update_tokens_fp8(const uint8_t* kc8, const int* page_table, const in
 
 void quest_select_pages(const uint16_t* q16, int q_ld, int T, int H, int KV, int D, const uint32_t* bbox,
                         const int* page_table, const int* pos_d, int budget_pages, int* sparse_pt, int* sparse_pos,
-                        cudaStream_t s) {
+                        cudaStream_t s, int max_lp) {
     if (T <= 0 || !q16 || !bbox || !sparse_pt || !sparse_pos) return;
     quest_select_pages_kernel<<<1, 256, 0, s>>>(q16, q_ld, T, H, KV, D, bbox, page_table, pos_d,
-                                                std::max(16, budget_pages), sparse_pt, sparse_pos);
+                                                std::max(16, budget_pages), sparse_pt, sparse_pos,
+                                                max_lp > 0 ? max_lp : kQuestMaxLogicalPages);
     check("quest_select_pages");
 }
 
