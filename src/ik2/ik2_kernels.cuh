@@ -631,6 +631,6 @@ void quest_update_tokens_fp8(const uint8_t* kc8, const int* page_table, const in
 /// Selects Top-(budget_pages) KV pages (pinning Page 0 + last 10 local pages >= 2048 extent) into sparse_pt & sparse_pos.
 void quest_select_pages(const uint16_t* q16, int q_ld, int T, int H, int KV, int D, const uint32_t* bbox,
                         const int* page_table, const int* pos_d, int budget_pages, int* sparse_pt, int* sparse_pos,
-                        cudaStream_t s);
+                        cudaStream_t s, int max_lp = 2048);
 
 }  // namespace ik2::k

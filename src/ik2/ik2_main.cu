@@ -280,7 +280,8 @@ int g_kv_max_pages = 0;         // max logical pages per slot
 int* g_kv_pt_d = nullptr;       // device [g_parallel][g_kv_max_pages] page tables (null when g_parallel == 1)
 bool g_sparse_kv = false;       // IK2_SPARSE_KV=1: Quest page-level [min_k, max_k] sparse FP8 KV attention
 int g_sparse_budget_pages = 64; // IK2_SPARSE_BUDGET_PAGES: Top-K pages kept per decode/verify step (default 64 = 16,384 tokens)
-int* g_sparse_pt_d = nullptr;   // device [max_pages] temporary selected page table (CUDA-Graph-capturable)
+int g_sparse_max_lp = 0;        // allocated logical page capacity of g_sparse_pt_d
+int* g_sparse_pt_d = nullptr;   // device [g_sparse_max_lp] temporary selected page table (CUDA-Graph-capturable)
 int* g_sparse_pos_d = nullptr;  // device [kBlockMax] remapped effective positions (CUDA-Graph-capturable)
 
 // A layer visit and its own state.  Without a loop a visit is a layer; a looped core's layer is visited once a pass,
@@ -2671,7 +2672,7 @@ void fast_token_launches(Model& M, Work& W, OutMode out_mode, int slot = 0) {
                 if (Ly.bbox && !Ly.sliding) {
                     k::quest_update_tokens_fp8(Ly.kc8, Ly.page_table, W.pos, 1, c.KV, c.D, 1.0f / k_scale, Ly.bbox, g_s);
                     k::quest_select_pages(q16, HD, 1, c.H, c.KV, c.D, Ly.bbox, Ly.page_table, W.pos,
-                                          g_sparse_budget_pages, g_sparse_pt_d, g_sparse_pos_d, g_s);
+                                          g_sparse_budget_pages, g_sparse_pt_d, g_sparse_pos_d, g_s, g_sparse_max_lp);
                     attn_pt = g_sparse_pt_d;
                     attn_pos = g_sparse_pos_d;
                 }
@@ -3052,7 +3053,7 @@ void fast_block_launches(Model& M, Work& W, int T, OutMode out_mode, int slot = 
             if (Ly.bbox && !Ly.sliding) {
                 k::quest_update_tokens_fp8(Ly.kc8, Ly.page_table, W.pos, T, c.KV, c.D, 1.0f / k_scale, Ly.bbox, g_s);
                 k::quest_select_pages(q16, HD, T, c.H, c.KV, c.D, Ly.bbox, Ly.page_table, W.pos,
-                                      g_sparse_budget_pages, g_sparse_pt_d, g_sparse_pos_d, g_s);
+                                      g_sparse_budget_pages, g_sparse_pt_d, g_sparse_pos_d, g_s, g_sparse_max_lp);
                 attn_pt = g_sparse_pt_d;
                 attn_pos = g_sparse_pos_d;
             }
@@ -5693,6 +5694,7 @@ int main(int argc, char** argv) {
     if (g_sparse_kv) {
         use_dev(0);
         const int max_lp = std::max(2048, (ctx + k::kKvPageSize - 1) / k::kKvPageSize);
+        g_sparse_max_lp = max_lp;
         g_sparse_pt_d = dalloc<int>((size_t) max_lp);
         g_sparse_pos_d = dalloc<int>((size_t) kBlockMax);
         CU(cudaMemset(g_sparse_pt_d, 0, (size_t) max_lp * sizeof(int)));

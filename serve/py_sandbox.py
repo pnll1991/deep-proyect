@@ -1,23 +1,30 @@
 """serve/py_sandbox.py - Hardened rootless Python sandbox for `-deep` Tool-Integrated Reasoning (`run_python`).
 
 Security layers (defense-in-depth):
-  1. Rootless Linux namespace isolation via `bwrap` (`--unshare-all --die-with-parent --new-session --clearenv`):
+  1. Fail-closed rootless Linux namespace isolation via `bwrap` (`--unshare-all --die-with-parent --new-session --clearenv`):
      - No network namespace (blocks host loopback `:18000`, `:3790`, `:22`, and all external traffic).
-     - No `/home`, no `/etc/passwd`, no host `/tmp` (only minimal read-only `/usr`, `/lib`, `/lib64`, `/bin` + ephemeral `--tmpfs /tmp`).
+     - No `/home` listing, no `/etc/passwd`, no host `/tmp` (minimal read-only `/usr`, `/lib`, `/lib64`, `/bin`,
+       plus read-only `sys.base_prefix` / `sys.prefix` when running inside virtualenvs/uv/mise + ephemeral `--tmpfs /tmp`).
      - Fixed `cwd=/tmp` and minimal clean env (`PATH=/usr/bin:/bin`, no `HOME`, no tokens/secrets).
-  2. Fallback on hosts without `bwrap`: `unshare -rn` (when available) + ephemeral tempdir + clean `env` (`env -i` equivalent).
+     - Refuses execution if `bwrap` is unavailable unless `DEEP_ALLOW_UNSAFE_NO_SANDBOX=1` is explicitly set.
+  2. Code delivered via `stdin` (`sys.stdin.read()`) rather than environment/argv (no `/proc/<pid>/cmdline` leak or `E2BIG`).
   3. In-process `resource.setrlimit` caps before executing untrusted code:
      - `RLIMIT_CPU` (default 5s CPU time), `RLIMIT_AS` (256 MiB), `RLIMIT_FSIZE` (1 MiB),
        `RLIMIT_NOFILE` (32), `RLIMIT_NPROC` (32, blocks fork bombs), `os.umask(0o077)`.
-  4. `stdin=DEVNULL`, strict wall-clock timeout, and hard stdout/stderr output cap.
+  4. `subprocess.Popen(..., start_new_session=True)` with strict wall-clock timeout, hard per-pipe byte cap (128 KiB)
+     against direct `os.write(1/2, ...)` OOM attacks, and full process-group kill (`os.killpg(..., SIGKILL)`).
 """
 from __future__ import annotations
 
+import math
 import os
+import selectors
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
+import time
 
 DEFAULT_CPU_LIMIT_S = 5
 DEFAULT_WALL_TIMEOUT_S = 6.5
@@ -26,6 +33,7 @@ DEFAULT_NPROC_LIMIT = 32
 DEFAULT_NOFILE_LIMIT = 32
 DEFAULT_FSIZE_LIMIT_BYTES = 1024 * 1024
 DEFAULT_MAX_OUTPUT_CHARS = 2500
+DEFAULT_MAX_PIPE_BYTES = 128 * 1024
 
 RUN_PYTHON_TOOL = {
     "name": "run_python",
@@ -57,10 +65,10 @@ nproc = int(os.environ.get("_SB_NPROC", "32"))
 nofile = int(os.environ.get("_SB_NOFILE", "32"))
 fsize = int(os.environ.get("_SB_FSIZE", str(1024 * 1024)))
 max_out = int(os.environ.get("_SB_MAX_OUT", "2500"))
-code = os.environ.pop("_SB_CODE", "")
 for _k in list(os.environ.keys()):
     if _k.startswith("_SB_"):
         os.environ.pop(_k, None)
+code = sys.stdin.read()
 
 if resource is not None:
     def _cap(lim, val):
@@ -123,11 +131,81 @@ _UNSHARE_OK: bool | None = None
 
 
 def _system_python() -> str:
-    """Prefer system Python under /usr/bin so bwrap never needs to bind /home."""
+    """Prefer system Python under /usr/bin; otherwise resolve active virtualenv/uv/mise interpreter."""
     for cand in ("/usr/bin/python3", "/bin/python3"):
         if os.path.isfile(cand) and os.access(cand, os.X_OK):
             return cand
+    real_exe = os.path.realpath(sys.executable)
+    if real_exe and os.path.isfile(real_exe) and os.access(real_exe, os.X_OK):
+        return real_exe
     return sys.executable
+
+
+def _extra_ro_python_prefixes() -> list[str]:
+    """Collect distinct read-only Python prefixes outside `/usr` (for virtualenvs, uv, mise, hostedtoolcache)."""
+    forbidden = {"/", "/home", "/root", "/etc", "/var", "/tmp", "/proc", "/dev", "/usr", "/bin", "/lib", "/lib64"}
+    out: list[str] = []
+    seen: set[str] = set()
+    for raw in (sys.base_prefix, os.path.realpath(sys.base_prefix), sys.prefix, os.path.realpath(sys.prefix)):
+        if not raw:
+            continue
+        p = os.path.abspath(raw)
+        if p in seen or p in forbidden or not os.path.isdir(p):
+            continue
+        if p.startswith(("/usr/", "/bin/", "/lib/", "/lib64/")):
+            continue
+        if p.startswith("/home/") and p.count("/") < 3:
+            continue
+        seen.add(p)
+        out.append(p)
+    return out
+
+
+def _bwrap_prefix(bwrap: str) -> list[str]:
+    cmd = [
+        bwrap,
+        "--unshare-all",
+        "--die-with-parent",
+        "--new-session",
+        "--clearenv",
+    ]
+    for d in ("/usr", "/lib", "/lib64", "/bin"):
+        if os.path.exists(d):
+            cmd += ["--ro-bind", d, d]
+    extra_prefixes = _extra_ro_python_prefixes()
+    locked_dirs: set[str] = set()
+    for p in extra_prefixes:
+        if p.startswith("/home/"):
+            parts = p.split("/")
+            for depth in (2, 3):  # /home and /home/<user> execute-only (0111) so /home cannot be listed
+                if len(parts) > depth:
+                    parent = "/".join(parts[:depth])
+                    if parent and parent not in locked_dirs:
+                        cmd += ["--perms", "0111", "--dir", parent]
+                        locked_dirs.add(parent)
+        cmd += ["--ro-bind", p, p]
+    cmd += [
+        "--proc", "/proc",
+        "--dev", "/dev",
+        "--size", "67108864",
+        "--tmpfs", "/tmp",
+        "--chdir", "/tmp",
+    ]
+    return cmd
+
+
+def _bwrap_cmd(
+    bwrap: str,
+    clean_env: dict[str, str] | None = None,
+    *,
+    py: str | None = None,
+    script: str | None = None,
+) -> list[str]:
+    cmd = _bwrap_prefix(bwrap)
+    for k, v in (clean_env or {}).items():
+        cmd += ["--setenv", k, v]
+    cmd += [py or _system_python(), "-I", "-c", _RUNNER_SCRIPT if script is None else script]
+    return cmd
 
 
 def _probe_bwrap() -> bool:
@@ -136,13 +214,13 @@ def _probe_bwrap() -> bool:
         return _BWRAP_OK
     bwrap = shutil.which("bwrap")
     py = _system_python()
-    if not bwrap or not py.startswith(("/usr/", "/bin/")):
+    if not bwrap or not py or not os.path.isfile(py):
         _BWRAP_OK = False
         return False
-    cmd = _bwrap_prefix(bwrap) + [py, "-I", "-c", "print(1)"]
+    cmd = _bwrap_cmd(bwrap, py=py, script="import sys; print(sys.stdin.read().strip())")
     try:
-        r = subprocess.run(cmd, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=3)
-        _BWRAP_OK = (r.returncode == 0 and r.stdout.strip() == "1")
+        rc, out, _, timed_out, overflow = _exec_bounded(cmd, b"1\n", wall_timeout_s=3.0, max_pipe_bytes=4096, env={})
+        _BWRAP_OK = (not timed_out and not overflow and rc == 0 and out.strip() == "1")
     except Exception:
         _BWRAP_OK = False
     return _BWRAP_OK
@@ -157,49 +235,159 @@ def _probe_unshare() -> bool:
         _UNSHARE_OK = False
         return False
     try:
-        r = subprocess.run([unshare, "-rn", "true"], stdin=subprocess.DEVNULL, capture_output=True, timeout=3)
-        _UNSHARE_OK = (r.returncode == 0)
+        rc, _, _, timed_out, overflow = _exec_bounded([unshare, "-rn", "true"], b"", wall_timeout_s=3.0, max_pipe_bytes=4096)
+        _UNSHARE_OK = (not timed_out and not overflow and rc == 0)
     except Exception:
         _UNSHARE_OK = False
     return _UNSHARE_OK
 
 
-def _bwrap_prefix(bwrap: str) -> list[str]:
-    cmd = [
-        bwrap,
-        "--unshare-all",
-        "--die-with-parent",
-        "--new-session",
-        "--clearenv",
-    ]
-    for d in ("/usr", "/lib", "/lib64", "/bin"):
-        if os.path.exists(d):
-            cmd += ["--ro-bind", d, d]
-    cmd += [
-        "--proc", "/proc",
-        "--dev", "/dev",
-        "--size", "67108864",
-        "--tmpfs", "/tmp",
-        "--chdir", "/tmp",
-    ]
-    return cmd
+def _kill_pgroup(proc: subprocess.Popen[bytes]) -> None:
+    try:
+        os.killpg(proc.pid, signal.SIGKILL)
+    except ProcessLookupError:
+        return
+    except PermissionError:
+        try:
+            proc.kill()
+        except ProcessLookupError:
+            return
+
+
+def _exec_bounded(
+    cmd: list[str],
+    stdin_bytes: bytes,
+    *,
+    wall_timeout_s: float,
+    max_pipe_bytes: int,
+    cwd: str | None = None,
+    env: dict[str, str] | None = None,
+) -> tuple[int, str, str, bool, bool]:
+    """Run `cmd` in a new session/process-group, streaming `stdin_bytes` and capping stdout/stderr bytes."""
+    deadline = time.monotonic() + max(0.1, float(wall_timeout_s))
+    proc = subprocess.Popen(
+        cmd,
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        start_new_session=True,
+        cwd=cwd,
+        env=env,
+    )
+    out_buf = bytearray()
+    err_buf = bytearray()
+    timed_out = False
+    overflow = False
+    sel = selectors.DefaultSelector()
+    try:
+        assert proc.stdin is not None and proc.stdout is not None and proc.stderr is not None
+        os.set_blocking(proc.stdout.fileno(), False)
+        os.set_blocking(proc.stderr.fileno(), False)
+        sel.register(proc.stdout, selectors.EVENT_READ)
+        sel.register(proc.stderr, selectors.EVENT_READ)
+
+        in_view = memoryview(stdin_bytes)
+        in_off = 0
+        if len(in_view) == 0:
+            proc.stdin.close()
+        else:
+            os.set_blocking(proc.stdin.fileno(), False)
+            sel.register(proc.stdin, selectors.EVENT_WRITE)
+
+        while sel.get_map():
+            rem = deadline - time.monotonic()
+            if rem <= 0:
+                timed_out = True
+                break
+            events = sel.select(timeout=min(rem, 0.1))
+            if not events and (deadline - time.monotonic()) <= 0:
+                timed_out = True
+                break
+            for key, _ in events:
+                fobj = key.fileobj
+                if fobj is proc.stdin:
+                    try:
+                        written = os.write(proc.stdin.fileno(), in_view[in_off:])
+                    except (BlockingIOError, InterruptedError):
+                        continue
+                    except BrokenPipeError:
+                        sel.unregister(proc.stdin)
+                        proc.stdin.close()
+                        continue
+                    in_off += written
+                    if in_off >= len(in_view):
+                        sel.unregister(proc.stdin)
+                        proc.stdin.close()
+                else:
+                    target = out_buf if fobj is proc.stdout else err_buf
+                    try:
+                        chunk = os.read(fobj.fileno(), 16384)
+                    except (BlockingIOError, InterruptedError):
+                        continue
+                    except OSError:
+                        chunk = b""
+                    if not chunk:
+                        sel.unregister(fobj)
+                        fobj.close()
+                    else:
+                        target.extend(chunk)
+                        if len(target) > max_pipe_bytes:
+                            overflow = True
+                            break
+            if overflow:
+                break
+
+        if timed_out or overflow:
+            _kill_pgroup(proc)
+            proc.wait()
+        else:
+            rem = max(0.05, deadline - time.monotonic())
+            try:
+                proc.wait(timeout=rem)
+            except subprocess.TimeoutExpired:
+                timed_out = True
+                _kill_pgroup(proc)
+                proc.wait()
+    except BaseException:
+        _kill_pgroup(proc)
+        proc.wait()
+        raise
+    finally:
+        sel.close()
+        for pipe in (proc.stdin, proc.stdout, proc.stderr):
+            if pipe is not None and not pipe.closed:
+                try:
+                    pipe.close()
+                except OSError:
+                    pass
+
+    rc = proc.returncode if proc.returncode is not None else -9
+    return (
+        rc,
+        out_buf.decode("utf-8", errors="replace"),
+        err_buf.decode("utf-8", errors="replace"),
+        timed_out,
+        overflow,
+    )
 
 
 def run_python_sandboxed(
     code: str,
     *,
-    cpu_limit_s: int = DEFAULT_CPU_LIMIT_S,
+    cpu_limit_s: int | float = DEFAULT_CPU_LIMIT_S,
     wall_timeout_s: float = DEFAULT_WALL_TIMEOUT_S,
     mem_limit_mb: int = DEFAULT_MEM_LIMIT_MB,
     nproc_limit: int = DEFAULT_NPROC_LIMIT,
     max_output_chars: int = DEFAULT_MAX_OUTPUT_CHARS,
+    max_pipe_bytes: int = DEFAULT_MAX_PIPE_BYTES,
 ) -> str:
-    """Execute Python `code` in a rootless isolated sandbox and return capped output."""
+    """Execute Python `code` in a fail-closed rootless `bwrap` sandbox and return capped output."""
     if not isinstance(code, str) or not code.strip():
         return "ERROR: empty code"
     if len(code) > 32768:
         return "ERROR: code exceeds 32KB limit"
 
+    cpu_int = max(1, int(math.ceil(float(cpu_limit_s))))
     clean_env = {
         "PATH": "/usr/bin:/bin",
         "TMPDIR": "/tmp",
@@ -207,38 +395,38 @@ def run_python_sandboxed(
         "PYTHONDONTWRITEBYTECODE": "1",
         "PYTHONSAFEPATH": "1",
         "OPENBLAS_NUM_THREADS": "1",
-        "_SB_CPU": str(int(cpu_limit_s)),
+        "_SB_CPU": str(cpu_int),
         "_SB_MEM": str(int(mem_limit_mb) * 1024 * 1024),
         "_SB_NPROC": str(int(nproc_limit)),
         "_SB_NOFILE": str(DEFAULT_NOFILE_LIMIT),
         "_SB_FSIZE": str(DEFAULT_FSIZE_LIMIT_BYTES),
         "_SB_MAX_OUT": str(int(max_output_chars)),
-        "_SB_CODE": code,
     }
+    stdin_bytes = code.encode("utf-8", errors="replace")
 
     if _probe_bwrap():
         bwrap = shutil.which("bwrap") or "/usr/bin/bwrap"
-        py = _system_python()
-        cmd = _bwrap_prefix(bwrap)
-        for k, v in clean_env.items():
-            cmd += ["--setenv", k, v]
-        cmd += [py, "-I", "-c", _RUNNER_SCRIPT]
+        cmd = _bwrap_cmd(bwrap, clean_env)
         try:
-            proc = subprocess.run(
+            rc, out, err, timed_out, overflow = _exec_bounded(
                 cmd,
-                stdin=subprocess.DEVNULL,
-                capture_output=True,
-                text=True,
-                timeout=wall_timeout_s,
+                stdin_bytes,
+                wall_timeout_s=wall_timeout_s,
+                max_pipe_bytes=max_pipe_bytes,
                 env={},
             )
-            return _format_proc(proc, max_output_chars)
-        except subprocess.TimeoutExpired:
-            return f"ERROR: Execution timed out after {wall_timeout_s:.1f}s"
+            if timed_out:
+                return f"ERROR: Execution timed out after {wall_timeout_s:.1f}s"
+            if overflow:
+                return f"ERROR: Output exceeded {max_pipe_bytes} bytes limit"
+            return _format_output(rc, out, err, max_output_chars)
         except Exception as exc:
             return f"ERROR: Sandbox launch failed: {exc}"
 
-    # Fallback without bwrap (e.g. non-Linux or restricted CI container)
+    if os.environ.get("DEEP_ALLOW_UNSAFE_NO_SANDBOX") != "1":
+        return "ERROR: bubblewrap (bwrap) sandbox unavailable"
+
+    # Explicit opt-in unsafe fallback (`DEEP_ALLOW_UNSAFE_NO_SANDBOX=1` only)
     py = sys.executable
     with tempfile.TemporaryDirectory(prefix="ik2_sb_") as td:
         clean_env["TMPDIR"] = td
@@ -246,30 +434,35 @@ def run_python_sandboxed(
             py, "-I", "-c", _RUNNER_SCRIPT
         ]
         try:
-            proc = subprocess.run(
+            rc, out, err, timed_out, overflow = _exec_bounded(
                 cmd,
-                stdin=subprocess.DEVNULL,
-                capture_output=True,
-                text=True,
-                timeout=wall_timeout_s,
+                stdin_bytes,
+                wall_timeout_s=wall_timeout_s,
+                max_pipe_bytes=max_pipe_bytes,
                 cwd=td,
                 env=clean_env,
             )
-            return _format_proc(proc, max_output_chars)
-        except subprocess.TimeoutExpired:
-            return f"ERROR: Execution timed out after {wall_timeout_s:.1f}s"
+            if timed_out:
+                return f"ERROR: Execution timed out after {wall_timeout_s:.1f}s"
+            if overflow:
+                return f"ERROR: Output exceeded {max_pipe_bytes} bytes limit"
+            return _format_output(rc, out, err, max_output_chars)
         except Exception as exc:
             return f"ERROR: Sandbox launch failed: {exc}"
 
 
-def _format_proc(proc: subprocess.CompletedProcess[str], max_output_chars: int) -> str:
-    out = (proc.stdout or "").strip()
-    err = (proc.stderr or "").strip()
-    if proc.returncode != 0 and not out:
-        if proc.returncode in (-24, 152):  # SIGXCPU
+def _format_output(returncode: int, stdout: str, stderr: str, max_output_chars: int) -> str:
+    out = (stdout or "").strip()
+    err = (stderr or "").strip()
+    if returncode != 0 and not out:
+        if returncode in (-24, 152):  # SIGXCPU
             return "ERROR: CPU time limit exceeded"
-        if proc.returncode in (-9, 137):   # SIGKILL (OOM / limit)
+        if returncode in (-9, 137):   # SIGKILL (OOM / limit)
             return "ERROR: Process killed (memory or resource limit exceeded)"
-        return f"ERROR: exit {proc.returncode}" + (f": {err}" if err else "")[:max_output_chars]
+        return f"ERROR: exit {returncode}" + (f": {err}" if err else "")[:max_output_chars]
     combined = out + (f"\nSTDERR: {err}" if err and "STDERR:" not in out else "")
     return (combined.strip() or "(no output)")[:max_output_chars]
+
+
+def _format_proc(proc: subprocess.CompletedProcess[str], max_output_chars: int) -> str:
+    return _format_output(proc.returncode, proc.stdout or "", proc.stderr or "", max_output_chars)

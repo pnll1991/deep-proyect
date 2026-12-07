@@ -646,6 +646,156 @@ class DeepLoopTests(unittest.TestCase):
         self.assertIn("juego de pago", text_en)
         self.assertNotIn("Based on the official store policies", text_en)
 
+    def test_deep_config_from_dict_handles_nan_inf_and_invalid_strings(self):
+        import math
+        bad_payload = {
+            "n": "not-an-int",
+            "temperature": "NaN",
+            "top_p": "inf",
+            "min_p": "-inf",
+            "verifier_temperature": float("nan"),
+            "max_snippet_chars": "abc",
+            "max_reasoning_chars": float("inf"),
+            "think_budget_ratio": "NaN",
+            "think_budget_cap": "oops",
+            "top_logprobs": True,
+            "window": "NaN",
+            "abort_warmup": "bad",
+            "abort_ratio": float("nan"),
+            "early_exit_conf": "NaN",
+            "solo_exit_conf": float("inf"),
+            "hedge_delay_s": "NaN",
+            "max_python_rounds": "bad",
+            "cisc_beta": "NaN",
+        }
+        cfg = deep_loop.DeepConfig.from_dict(bad_payload)
+        self.assertEqual(cfg.n, deep_loop.DEFAULT_N)
+        self.assertEqual(cfg.temperature, deep_loop.DEFAULT_TEMP)
+        self.assertEqual(cfg.top_p, deep_loop.DEFAULT_TOP_P)
+        self.assertEqual(cfg.min_p, deep_loop.DEFAULT_MIN_P)
+        self.assertEqual(cfg.top_logprobs, deep_loop.DEEPCONF_TOP_K)
+        for k, v in cfg.to_dict().items():
+            if isinstance(v, float):
+                self.assertTrue(math.isfinite(v), f"{k}={v} is not finite")
+
+        opts = deep_loop.deep_options({"model": "inkling-2-mini-deep", "temperature": "NaN", "deep_loop": bad_payload})
+        for k, v in opts.items():
+            if isinstance(v, float):
+                self.assertTrue(math.isfinite(v), f"opts[{k}]={v} is not finite")
+
+    def test_codet_consensus_pick_clusters_behaviorally_equivalent_functions(self):
+        from unittest import mock
+        # Three distinct ASTs for `def sum_sq(n)`: C0 & C1 compute sum of squares 0..n, C2 is buggy.
+        c0 = deep_loop.Candidate(
+            index=0,
+            content="```python\ndef sum_sq(n):\n    return sum(i * i for i in range(max(0, n) + 1))\n```",
+            min_group_conf=4.2,
+            confidence_tokens=32,
+        )
+        c1 = deep_loop.Candidate(
+            index=1,
+            content=(
+                "```python\ndef sum_sq(n):\n"
+                "    acc = 0\n"
+                "    k = 0\n"
+                "    while k <= max(0, n):\n"
+                "        acc += k ** 2\n"
+                "        k += 1\n"
+                "    return acc\n```"
+            ),
+            min_group_conf=5.1,
+            confidence_tokens=32,
+        )
+        c2 = deep_loop.Candidate(
+            index=2,
+            content="```python\ndef sum_sq(n):\n    return n * n + 1\n```",
+            min_group_conf=4.8,
+            confidence_tokens=32,
+        )
+        # Raw AST keys differ between generator comprehension and while-loop:
+        self.assertNotEqual(deep_loop.extract_consensus_key(c0), deep_loop.extract_consensus_key(c1))
+
+        picked = deep_loop._codet_consensus_pick([c0, c1, c2])
+        self.assertIsNotNone(picked)
+        self.assertEqual(picked.index, 1)  # Higher-confidence member of the 2/3 functionally-equivalent cluster
+
+        winner, _, win_key = deep_loop.select_majority_candidate([c0, c1, c2])
+        self.assertIsNotNone(win_key)
+        self.assertEqual(win_key[0], "py_codet")
+        self.assertEqual(winner.index, 1)
+
+        # If sandbox returns ERROR:, _codet_consensus_pick fails closed cleanly with None
+        with mock.patch.object(deep_loop.py_sandbox, "run_python_sandboxed", return_value="ERROR: sandbox timeout"):
+            self.assertIsNone(deep_loop._codet_consensus_pick([c0, c1, c2]))
+
+    def test_multimodal_embeddings_preserved_in_collect_run_with_python(self):
+        import tempfile
+        with tempfile.NamedTemporaryFile(suffix=".sve", delete=False) as tf:
+            tf.write(b"SVE1multimodal_py")
+            sve_path = tf.name
+        py_call = FakeToolCall("py_1", "run_python", {"code": "6 * 7"})
+        svc = FakeService([
+            {"tool_calls": [py_call], "tokens": 10},
+            {"content": "42. the answer is (B)", "tokens": 10},
+            {"content": "the answer is (B)", "tokens": 10},
+            {"content": "the answer is (B)", "tokens": 10},
+        ], engine_logprobs=20, engine_multi=3)
+        svc.embeddings.path = sve_path
+        req = {"model": "inkling-2-mini-deep", "deep_loop": {"python_tool": True, "max_python_rounds": 1, "window": 8}}
+        out = list(deep_loop.run_deep(
+            svc, [{"role": "user", "content": "Read numbers in image: 6 * 7"}], None, {}, [1, 2], True, 512,
+            req, threading.Event(),
+        ))
+        self.assertEqual(len(svc.calls), 4)
+        self.assertTrue(all(c["emb"] == sve_path and c["emb_exists"] for c in svc.calls))
+        self.assertFalse(os.path.exists(sve_path))
+        self.assertIn("(B)", "".join(ev.text for k, ev in out if k == "event" and ev.kind == "content"))
+
+    def test_sse_disconnect_generator_exit_cancels_gpu_threads(self):
+        import time
+        started_all = threading.Event()
+        active_count = 0
+        count_lock = threading.Lock()
+
+        class SlowParallelService(FakeService):
+            def run(self, ids, thinking, tools, max_new, sampling, cancel):
+                nonlocal active_count
+                with count_lock:
+                    active_count += 1
+                    if active_count >= 2:
+                        started_all.set()
+                try:
+                    for step_i in range(40):
+                        if cancel.is_set():
+                            with self._lock:
+                                self.aborted_passes.append(step_i)
+                            yield "done", {"finish": "cancel", "completion_tokens": step_i, "prompt_tokens": 2, "reused": 0}
+                            return
+                        yield "event", Event("reasoning", f"t{step_i} ", logprobs=_mk_lp_entries(1, -4.0))
+                        time.sleep(0.02)
+                    yield "done", {"finish": "stop", "completion_tokens": 40, "prompt_tokens": 2, "reused": 0}
+                finally:
+                    with count_lock:
+                        active_count -= 1
+
+        svc = SlowParallelService([], engine_logprobs=20, engine_multi=3)
+        caller_cancel = threading.Event()
+        req = {
+            "model": "inkling-2-mini-deep",
+            "stream": True,
+            "deep_loop": {"hedge_delay_s": 0.01, "solo_exit_conf": 0.0, "early_exit_conf": 0.0},
+        }
+        gen = deep_loop.run_deep(svc, [{"role": "user", "content": "Hard problem"}], None, {}, [1, 2], True, 512, req, caller_cancel)
+        for _ in range(10):
+            nxt = next(gen)
+            if started_all.is_set():
+                break
+        # Simulate SSE client disconnect (`GeneratorExit`)
+        gen.close()
+        self.assertEqual(active_count, 0, "all parallel GPU threads must terminate on GeneratorExit")
+        self.assertGreaterEqual(len(svc.aborted_passes), 1)
+        self.assertFalse(caller_cancel.is_set())
+
 
 if __name__ == "__main__":
     unittest.main()

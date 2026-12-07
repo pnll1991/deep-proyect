@@ -78,6 +78,28 @@ uint16_t f2bf_host(float f) {
 }
 
 // ---- safetensors reader (mmap on Linux)
+#ifndef _WIN32
+struct FdGuard {
+    int fd = -1;
+    explicit FdGuard(int f) : fd(f) {}
+    ~FdGuard() {
+        if (fd >= 0) ::close(fd);
+    }
+    FdGuard(const FdGuard&) = delete;
+    FdGuard& operator=(const FdGuard&) = delete;
+};
+#endif
+
+struct FileGuard {
+    FILE* fp = nullptr;
+    explicit FileGuard(FILE* f) : fp(f) {}
+    ~FileGuard() {
+        if (fp) std::fclose(fp);
+    }
+    FileGuard(const FileGuard&) = delete;
+    FileGuard& operator=(const FileGuard&) = delete;
+};
+
 struct StTensor {
     std::string dtype;
     std::vector<int64_t> shape;
@@ -86,6 +108,7 @@ struct StTensor {
 struct StFile {
     std::string path;
     uint64_t data0 = 0;
+    uint64_t file_size = 0;
     std::map<std::string, StTensor> t;
 #ifndef _WIN32
     const uint8_t* mapped = nullptr;
@@ -100,7 +123,7 @@ struct StFile {
     StFile(const StFile&) = delete;
     StFile& operator=(const StFile&) = delete;
     StFile(StFile&& o) noexcept
-        : path(std::move(o.path)), data0(o.data0), t(std::move(o.t))
+        : path(std::move(o.path)), data0(o.data0), file_size(o.file_size), t(std::move(o.t))
 #ifndef _WIN32
           , mapped(o.mapped), mapped_size(o.mapped_size)
 #endif
@@ -109,6 +132,7 @@ struct StFile {
         o.mapped = nullptr;
         o.mapped_size = 0;
 #endif
+        o.file_size = 0;
     }
     StFile& operator=(StFile&& o) noexcept {
         if (this != &o) {
@@ -121,6 +145,8 @@ struct StFile {
 #endif
             path = std::move(o.path);
             data0 = o.data0;
+            file_size = o.file_size;
+            o.file_size = 0;
             t = std::move(o.t);
         }
         return *this;
@@ -131,62 +157,94 @@ StFile st_open(const std::string& path) {
     StFile f;
     f.path = path;
 #ifndef _WIN32
-    const int fd = ::open(path.c_str(), O_RDONLY);
-    if (fd < 0) throw std::runtime_error("drafter: cannot open " + path);
-    struct stat st{};
-    if (::fstat(fd, &st) != 0 || st.st_size < 8) {
-        ::close(fd);
-        throw std::runtime_error("drafter: stat failed " + path);
+    void* mp = MAP_FAILED;
+    size_t msz = 0;
+    {
+        FdGuard fg(::open(path.c_str(), O_RDONLY));
+        if (fg.fd < 0) throw std::runtime_error("drafter: cannot open " + path);
+        struct stat st{};
+        if (::fstat(fg.fd, &st) != 0 || st.st_size < 8)
+            throw std::runtime_error("drafter: stat failed " + path);
+        msz = (size_t) st.st_size;
+        mp = ::mmap(nullptr, msz, PROT_READ, MAP_PRIVATE, fg.fd, 0);
     }
-    void* mp = ::mmap(nullptr, (size_t) st.st_size, PROT_READ, MAP_PRIVATE, fd, 0);
-    ::close(fd);
     if (mp == MAP_FAILED) throw std::runtime_error("drafter: mmap failed " + path);
     f.mapped = (const uint8_t*) mp;
-    f.mapped_size = (size_t) st.st_size;
+    f.mapped_size = msz;
+    f.file_size = (uint64_t) msz;
     uint64_t n = 0;
     std::memcpy(&n, f.mapped, 8);
     if (n > (64u << 20) || 8 + n > f.mapped_size) throw std::runtime_error("drafter: not a safetensors file");
     std::string h((const char*) (f.mapped + 8), n);
 #else
-    FILE* fp = std::fopen(path.c_str(), "rb");
-    if (!fp) throw std::runtime_error("drafter: cannot open " + path);
     uint64_t n = 0;
-    if (std::fread(&n, 8, 1, fp) != 1 || n > (64u << 20)) throw std::runtime_error("drafter: not a safetensors file");
-    std::string h(n, '\0');
-    if (std::fread(&h[0], 1, n, fp) != n) throw std::runtime_error("drafter: short header");
-    std::fclose(fp);
+    std::string h;
+    {
+        FileGuard fg(std::fopen(path.c_str(), "rb"));
+        if (!fg.fp) throw std::runtime_error("drafter: cannot open " + path);
+        if (_fseeki64(fg.fp, 0, SEEK_END) != 0) throw std::runtime_error("drafter: seek failed " + path);
+        const int64_t fsz = _ftelli64(fg.fp);
+        if (fsz < 8 || _fseeki64(fg.fp, 0, SEEK_SET) != 0) throw std::runtime_error("drafter: stat failed " + path);
+        f.file_size = (uint64_t) fsz;
+        if (std::fread(&n, 8, 1, fg.fp) != 1 || n > (64u << 20) || 8 + n > f.file_size)
+            throw std::runtime_error("drafter: not a safetensors file");
+        h.resize((size_t) n, '\0');
+        if (std::fread(&h[0], 1, (size_t) n, fg.fp) != (size_t) n) throw std::runtime_error("drafter: short header");
+    }
 #endif
     f.data0 = 8 + n;
-    size_t i = h.find('{') + 1;
+    const size_t root_b = h.find('{');
+    if (root_b == std::string::npos) throw std::runtime_error("drafter: bad safetensors header");
+    size_t i = root_b + 1;
     while (true) {
         const size_t q0 = h.find('"', i);
         if (q0 == std::string::npos) break;
         const size_t q1 = h.find('"', q0 + 1);
+        if (q1 == std::string::npos) throw std::runtime_error("drafter: bad safetensors header");
         const std::string name = h.substr(q0 + 1, q1 - q0 - 1);
-        const size_t ob = h.find('{', q1), oe = h.find('}', ob);
+        const size_t ob = h.find('{', q1);
+        const size_t oe = ob == std::string::npos ? std::string::npos : h.find('}', ob);
+        if (ob == std::string::npos || oe == std::string::npos)
+            throw std::runtime_error("drafter: bad safetensors entry " + name);
         const std::string body = h.substr(ob, oe - ob);
         i = oe + 1;
         if (name == "__metadata__") continue;
         StTensor t;
         const size_t d0 = body.find("\"dtype\"");
-        const size_t d1 = body.find('"', body.find(':', d0) + 1), d2 = body.find('"', d1 + 1);
+        const size_t dc = d0 == std::string::npos ? std::string::npos : body.find(':', d0);
+        const size_t d1 = dc == std::string::npos ? std::string::npos : body.find('"', dc + 1);
+        const size_t d2 = d1 == std::string::npos ? std::string::npos : body.find('"', d1 + 1);
+        if (d2 == std::string::npos) throw std::runtime_error("drafter: bad dtype for " + name);
         t.dtype = body.substr(d1 + 1, d2 - d1 - 1);
         auto ints = [&](const char* key) {
             std::vector<int64_t> v;
             const size_t a = body.find(key);
-            const size_t b0 = body.find('[', a), b1 = body.find(']', b0);
+            const size_t b0 = a == std::string::npos ? std::string::npos : body.find('[', a);
+            const size_t b1 = b0 == std::string::npos ? std::string::npos : body.find(']', b0);
+            if (b1 == std::string::npos) throw std::runtime_error("drafter: bad " + std::string(key) + " for " + name);
             const std::string list = body.substr(b0 + 1, b1 - b0 - 1);
             for (const char* p = list.c_str(); *p;) {
                 while (*p == ' ' || *p == ',') ++p;
                 if (!*p) break;
-                v.push_back(std::strtoll(p, (char**) &p, 10));
+                char* endp = nullptr;
+                v.push_back(std::strtoll(p, &endp, 10));
+                if (endp == p) throw std::runtime_error("drafter: bad integer in " + name);
+                p = endp;
             }
             return v;
         };
         t.shape = ints("\"shape\"");
         const auto off = ints("\"data_offsets\"");
-        if (off.size() != 2) throw std::runtime_error("drafter: bad entry " + name);
+        if (off.size() != 2 || off[0] < 0 || off[1] < off[0])
+            throw std::runtime_error("drafter: bad entry " + name);
         t.begin = (uint64_t) off[0], t.end = (uint64_t) off[1];
+#ifndef _WIN32
+        if (t.end > f.mapped_size || f.data0 > f.mapped_size - t.end || f.data0 + t.end > f.mapped_size)
+            throw std::runtime_error("drafter: tensor offsets out of bounds for " + name);
+#else
+        if (f.file_size > 0 && (t.end > f.file_size || f.data0 > f.file_size - t.end))
+            throw std::runtime_error("drafter: tensor offsets out of bounds for " + name);
+#endif
         f.t[name] = t;
     }
     return f;
@@ -198,34 +256,50 @@ const uint16_t* st_bf16_ptr(const StFile& f, const std::string& name, const std:
     if (it == f.t.end()) throw std::runtime_error("drafter: no tensor " + name);
     if (it->second.dtype != "BF16") throw std::runtime_error("drafter: " + name + " is " + it->second.dtype);
     if (it->second.shape != shape) throw std::runtime_error("drafter: " + name + ": unexpected shape");
-    n_out = (it->second.end - it->second.begin) / 2;
+    const uint64_t begin = it->second.begin, end = it->second.end;
+    if (end < begin || ((end - begin) & 1u) != 0)
+        throw std::runtime_error("drafter: " + name + ": invalid data_offsets");
+    uint64_t expected_elems = 1;
+    for (int64_t dim : shape) {
+        if (dim < 0 || (dim > 0 && expected_elems > ((uint64_t) -1) / 2 / (uint64_t) dim))
+            throw std::runtime_error("drafter: " + name + ": invalid shape");
+        expected_elems *= (uint64_t) dim;
+    }
+    if ((end - begin) != expected_elems * 2)
+        throw std::runtime_error("drafter: " + name + ": byte size mismatch");
 #ifndef _WIN32
-    if (f.mapped && (((uintptr_t) (f.mapped + f.data0 + it->second.begin)) & 1) == 0)
-        return (const uint16_t*) (f.mapped + f.data0 + it->second.begin);
+    if (f.mapped && (end > f.mapped_size || f.data0 > f.mapped_size - end || f.data0 + end > f.mapped_size))
+        throw std::runtime_error("drafter: " + name + ": data_offsets exceed mapped_size");
+#else
+    if (f.file_size > 0 && (end > f.file_size || f.data0 > f.file_size - end))
+        throw std::runtime_error("drafter: " + name + ": data_offsets exceed file_size");
+#endif
+    n_out = (size_t) ((end - begin) / 2);
+#ifndef _WIN32
+    if (f.mapped && (((uintptr_t) (f.mapped + f.data0 + begin)) & 1) == 0)
+        return (const uint16_t*) (f.mapped + f.data0 + begin);
 #endif
     fallback.resize(n_out);
 #ifdef _WIN32
-    FILE* fp = std::fopen(f.path.c_str(), "rb");
-    if (!fp) throw std::runtime_error("drafter: cannot open " + f.path);
-    if (_fseeki64(fp, (int64_t) (f.data0 + it->second.begin), SEEK_SET) != 0 ||
-        std::fread(fallback.data(), 2, n_out, fp) != n_out) {
-        std::fclose(fp);
+    FileGuard fg(std::fopen(f.path.c_str(), "rb"));
+    if (!fg.fp) throw std::runtime_error("drafter: cannot open " + f.path);
+    if (_fseeki64(fg.fp, (int64_t) (f.data0 + begin), SEEK_SET) != 0 ||
+        std::fread(fallback.data(), 2, n_out, fg.fp) != n_out) {
         throw std::runtime_error("drafter: read failed");
     }
-    std::fclose(fp);
 #else
     if (f.mapped) {
-        std::memcpy(fallback.data(), f.mapped + f.data0 + it->second.begin, n_out * 2);
+        std::memcpy(fallback.data(), f.mapped + f.data0 + begin, n_out * 2);
     } else {
-        const int fd = ::open(f.path.c_str(), O_RDONLY);
+        FdGuard fg(::open(f.path.c_str(), O_RDONLY));
+        if (fg.fd < 0) throw std::runtime_error("drafter: cannot open " + f.path);
         size_t done = 0;
         while (done < n_out * 2) {
-            const ssize_t r = ::pread(fd, (char*) fallback.data() + done, n_out * 2 - done,
-                                      (off_t) (f.data0 + it->second.begin + done));
+            const ssize_t r = ::pread(fg.fd, (char*) fallback.data() + done, n_out * 2 - done,
+                                      (off_t) (f.data0 + begin + done));
             if (r <= 0) throw std::runtime_error("drafter: read failed");
             done += (size_t) r;
         }
-        ::close(fd);
     }
 #endif
     return fallback.data();
@@ -423,7 +497,8 @@ struct DMat {
 
 struct DLayer {
     bool local = false;
-    float *in_norm, *post_norm, *dflare, *q_norm, *k_norm, *k_norm_ctx;
+    float *in_norm = nullptr, *post_norm = nullptr, *dflare = nullptr, *q_norm = nullptr, *k_norm = nullptr,
+          *k_norm_ctx = nullptr;
     DMat wqkv, wo, wkc, wvc, wgu, wd;
     float *kc = nullptr, *vc = nullptr;
     uint16_t *kc16 = nullptr, *vc16 = nullptr;
@@ -446,8 +521,8 @@ struct Drafter {
     float k_scale = 16.0f, v_scale = 4.0f;
     std::vector<void*> mem;
     std::vector<DLayer> L;
-    float *alpha, *norm, *mask, *mk_dflare, *rnn_b;
-    uint16_t *w1, *rnn_w;
+    float *alpha = nullptr, *norm = nullptr, *mask = nullptr, *mk_dflare = nullptr, *rnn_b = nullptr;
+    uint16_t *w1 = nullptr, *rnn_w = nullptr;
     std::vector<uint16_t> hout_w;
     std::vector<float> hout_b;
     std::vector<float> orig_fuse, orig_norm, orig_mk_dflare, orig_fold_scale;
@@ -460,14 +535,16 @@ struct Drafter {
     const uint16_t* head_q8d = nullptr;
     int* shortlist = nullptr;
     float* shortlist_scores = nullptr;
-    cublasHandle_t blas;
-    cudaStream_t s;
+    cublasHandle_t blas = nullptr;
+    cudaStream_t s = nullptr;
     size_t vram = 0;
     // work
-    float *x, *res, *h, *qkv, *q, *kk, *vv, *o, *gu, *f_rnn, *base, *state, *latent, *proj, *scratch, *mix;
-    uint16_t *hb, *hb2, *rnn_in;
-    __half* x16;
-    int *pos, *ctx_pos, *toks;
+    float *x = nullptr, *res = nullptr, *h = nullptr, *qkv = nullptr, *q = nullptr, *kk = nullptr, *vv = nullptr,
+          *o = nullptr, *gu = nullptr, *f_rnn = nullptr, *base = nullptr, *state = nullptr, *latent = nullptr,
+          *proj = nullptr, *scratch = nullptr, *mix = nullptr;
+    uint16_t *hb = nullptr, *hb2 = nullptr, *rnn_in = nullptr;
+    __half* x16 = nullptr;
+    int *pos = nullptr, *ctx_pos = nullptr, *toks = nullptr;
     int* h_out = nullptr;
     int* h_meta = nullptr;     // pinned host [8]: {P, anchor, salt_lo, salt_hi, inv_t_bits, ...}
     int* d_meta = nullptr;     // device [8]
@@ -488,6 +565,27 @@ struct Drafter {
     const int8_t* graph_head_q8 = nullptr;
     int graph_n_rows = 0, graph_n_vocab = 0;
     float graph_cap = 30.0f;
+
+    ~Drafter() {
+        if (s) cudaStreamSynchronize(s);
+        for (int i = 0; i < kBlock; ++i) {
+            if (graphs[i].exec) cudaGraphExecDestroy(graphs[i].exec);
+            if (graphs[i].graph) cudaGraphDestroy(graphs[i].graph);
+            if (base_graphs[i].exec) cudaGraphExecDestroy(base_graphs[i].exec);
+            if (base_graphs[i].graph) cudaGraphDestroy(base_graphs[i].graph);
+        }
+        for (int i = 0; i <= kBlock; ++i) {
+            if (ctx_graphs[i].exec) cudaGraphExecDestroy(ctx_graphs[i].exec);
+            if (ctx_graphs[i].graph) cudaGraphDestroy(ctx_graphs[i].graph);
+        }
+        if (cand_part) cudaFree(cand_part);
+        if (cand_d) cudaFree(cand_d);
+        if (cand_h) cudaFreeHost(cand_h);
+        for (void* p : mem) cudaFree(p);
+        if (h_out) cudaFreeHost(h_out);
+        if (h_meta) cudaFreeHost(h_meta);
+        if (h_ctx_pos) cudaFreeHost(h_ctx_pos);
+    }
 };
 
 namespace {
@@ -802,7 +900,7 @@ Drafter* load(const std::string& path, int C, int ctx, cublasHandle_t blas, cuda
     if (is_gguf(path)) f.g = std::make_unique<strata::GgufFile>(path);
     else f.st = st_open(path);
 
-    auto* d = new Drafter;
+    auto d = std::make_unique<Drafter>();
     Track track(&d->mem);
     d->C = C, d->ctx = ctx, d->blas = blas, d->s = s;
     d->kv8 = kv8 && (k::arch_class() >= 80);
@@ -849,7 +947,7 @@ Drafter* load(const std::string& path, int C, int ctx, cublasHandle_t blas, cuda
         d->alpha = dalloc<float>(a.size());
         cu(cudaMemcpy(d->alpha, a.data(), a.size() * 4, cudaMemcpyHostToDevice), "alpha");
     }
-    auto vec = [&](const std::string& n, int64_t len) { return up32f(d, src_f32(f, n, {len})); };
+    auto vec = [&](const std::string& n, int64_t len) { return up32f(d.get(), src_f32(f, n, {len})); };
     d->L.resize(layers);
     for (int i = 0; i < layers; ++i) {
         DLayer& l = d->L[i];
@@ -862,14 +960,14 @@ Drafter* load(const std::string& path, int C, int ctx, cublasHandle_t blas, cuda
         l.k_norm = vec(b + "self_attn.k_norm.weight", 128);
         l.k_norm_ctx = vec(b + "self_attn.k_norm_ctx.weight", 128);
         l.wqkv = load_mat(
-            d, f,
+            d.get(), f,
             {b + "self_attn.q_proj.weight", b + "self_attn.k_proj.weight", b + "self_attn.v_proj.weight"},
             {H * 128, KV * 128, KV * 128}, C);
-        l.wo = load_mat(d, f, {b + "self_attn.o_proj.weight"}, {C}, H * 128);
-        l.wkc = load_mat(d, f, {b + "self_attn.k_proj_ctx.weight"}, {KV * 128}, C);
-        l.wvc = load_mat(d, f, {b + "self_attn.v_proj_ctx.weight"}, {KV * 128}, C);
-        l.wgu = load_mat(d, f, {b + "mlp.gate_proj.weight", b + "mlp.up_proj.weight"}, {F, F}, C);
-        l.wd = load_mat(d, f, {b + "mlp.down_proj.weight"}, {C}, F);
+        l.wo = load_mat(d.get(), f, {b + "self_attn.o_proj.weight"}, {C}, H * 128);
+        l.wkc = load_mat(d.get(), f, {b + "self_attn.k_proj_ctx.weight"}, {KV * 128}, C);
+        l.wvc = load_mat(d.get(), f, {b + "self_attn.v_proj_ctx.weight"}, {KV * 128}, C);
+        l.wgu = load_mat(d.get(), f, {b + "mlp.gate_proj.weight", b + "mlp.up_proj.weight"}, {F, F}, C);
+        l.wd = load_mat(d.get(), f, {b + "mlp.down_proj.weight"}, {C}, F);
         if (l.local) {
             l.cap = std::min(ctx, 2048);
             l.kc16 = dalloc<uint16_t>((size_t) l.cap * KV * 128);
@@ -888,12 +986,12 @@ Drafter* load(const std::string& path, int C, int ctx, cublasHandle_t blas, cuda
         }
     }
     d->orig_norm = src_f32(f, "norm.weight", {C});
-    d->norm = up32f(d, d->orig_norm);
+    d->norm = up32f(d.get(), d->orig_norm);
     d->mask = vec("mask_embed", C);
     d->orig_mk_dflare = src_f32(f, "markov_head.dflare_norm.weight", {C});
-    d->mk_dflare = up32f(d, d->orig_mk_dflare);
-    d->w1 = up16(d, src_bf16(f, "markov_head.markov_w1.weight", {d->V, R}));
-    d->rnn_w = up16(d, src_bf16(f, "markov_head.rnn_proj.weight", {3 * R, 2 * R + 2 * C}));
+    d->mk_dflare = up32f(d.get(), d->orig_mk_dflare);
+    d->w1 = up16(d.get(), src_bf16(f, "markov_head.markov_w1.weight", {d->V, R}));
+    d->rnn_w = up16(d.get(), src_bf16(f, "markov_head.rnn_proj.weight", {3 * R, 2 * R + 2 * C}));
     d->rnn_b = vec("markov_head.rnn_proj.bias", 3 * R);
     d->hout_w = src_bf16(f, "markov_head.hidden_out.weight", {C, R});
     d->hout_b = src_f32(f, "markov_head.hidden_out.bias", {C});
@@ -922,31 +1020,10 @@ Drafter* load(const std::string& path, int C, int ctx, cublasHandle_t blas, cuda
     cu(cudaHostAlloc(&d->h_ctx_pos, sizeof(int), cudaHostAllocPortable), "h_ctx_pos");
     std::memset(d->h_meta, 0, 8 * sizeof(int));
     d->h_ctx_pos[0] = 0;
-    return d;
+    return d.release();
 }
 
-void destroy(Drafter* d) {
-    if (!d) return;
-    cudaStreamSynchronize(d->s);
-    for (int i = 0; i < kBlock; ++i) {
-        if (d->graphs[i].exec) cudaGraphExecDestroy(d->graphs[i].exec);
-        if (d->graphs[i].graph) cudaGraphDestroy(d->graphs[i].graph);
-        if (d->base_graphs[i].exec) cudaGraphExecDestroy(d->base_graphs[i].exec);
-        if (d->base_graphs[i].graph) cudaGraphDestroy(d->base_graphs[i].graph);
-    }
-    for (int i = 0; i <= kBlock; ++i) {
-        if (d->ctx_graphs[i].exec) cudaGraphExecDestroy(d->ctx_graphs[i].exec);
-        if (d->ctx_graphs[i].graph) cudaGraphDestroy(d->ctx_graphs[i].graph);
-    }
-    if (d->cand_part) cudaFree(d->cand_part);
-    if (d->cand_d) cudaFree(d->cand_d);
-    if (d->cand_h) cudaFreeHost(d->cand_h);
-    for (void* p : d->mem) cudaFree(p);
-    if (d->h_out) cudaFreeHost(d->h_out);
-    if (d->h_meta) cudaFreeHost(d->h_meta);
-    if (d->h_ctx_pos) cudaFreeHost(d->h_ctx_pos);
-    delete d;
-}
+void destroy(Drafter* d) { delete d; }
 
 bool matrices_q8(const Drafter* d) { return d && d->q8; }
 bool context_fp8(const Drafter* d) { return d && d->kv8; }
